@@ -1,0 +1,62 @@
+package {{PackageName}}
+
+import (
+	"context"
+	"fmt"
+
+	"{{ModelsImportPath}}"
+	"{{ProjectName}}/internal/pkg/paginator"
+	"gorm.io/gorm/clause"
+)
+
+func (r *Repository) Get(ctx context.Context, idstr string) ({{VariableName}} {{ModelPackageName}}.{{StructName}}) {
+	r.mdbCtx(ctx).Where("id", idstr).First(&{{VariableName}})
+	return
+}
+
+func (r *Repository) GetBy(ctx context.Context, field, value string) ({{VariableName}} {{ModelPackageName}}.{{StructName}}) {
+	r.mdbCtx(ctx).Where(fmt.Sprintf("%s = ?", field), value).First(&{{VariableName}})
+	return
+}
+
+func (r *Repository) All(ctx context.Context) ({{VariableNamePlural}} []{{ModelPackageName}}.{{StructName}}) {
+	r.mdbCtx(ctx).Find(&{{VariableNamePlural}})
+	return
+}
+
+func (r *Repository) IsExist(ctx context.Context, field, value string) bool {
+	var count int64
+	r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{}).Where(fmt.Sprintf("%s = ?", field), value).Count(&count)
+	return count > 0
+}
+
+func (r *Repository) Paginate(ctx context.Context, baseURL string, pagination paginator.Pagination, args ...paginator.Option) (*{{ModelPackageName}}.{{StructName}}ListPaging, error) {
+	var (
+		{{VariableNamePlural}} []*{{ModelPackageName}}.{{StructName}}
+		paging               paginator.Paging
+		err                  error
+	)
+
+	db := r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{})
+	paging, err = paginator.Paginate(db, &{{VariableNamePlural}}, baseURL, paginator.Pagination{
+		Page:     pagination.Page,
+		PageSize: pagination.PageSize,
+		Order:    "desc",
+	}, args...)
+	if err != nil {
+		return nil, fmt.Errorf("paginate {{VariableNamePlural}}: %w", err)
+	}
+
+	return &{{ModelPackageName}}.{{StructName}}ListPaging{
+		List:   {{VariableNamePlural}},
+		Paging: paging,
+	}, nil
+}
+
+// CreateOrUpdate 创建或更新.
+func (r *Repository) CreateOrUpdate(ctx context.Context, entity *{{ModelPackageName}}.{{StructName}}, primaryKey string, updateColumns []string) error {
+	return r.mdbCtx(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: primaryKey}},
+		DoUpdates: clause.AssignmentColumns(updateColumns),
+	}).Create(entity).Error
+}

@@ -1,0 +1,16 @@
+.idea/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.bak
+__MACOSX/
+.DS_Store
+.cache/
+
+.vscode/
+.Ds_Store
+*.log
