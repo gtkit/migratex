@@ -1,3 +1,0 @@
-package migrations
-
-// Package migrations stores v2 database migration registrations.

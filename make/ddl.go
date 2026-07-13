@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -16,25 +15,28 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-var CmdMakeDDL = &cobra.Command{
-	Use:   "ddl [model ...]",
-	Short: "Generate strict create table DDL for registered GORM models",
-	Args:  cobra.ArbitraryArgs,
-	RunE:  runMakeDDL,
+func newDDLCommand(base Config) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ddl [model ...]",
+		Short: "Generate strict create table DDL for registered GORM models",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMakeDDL(cmd, args, base)
+		},
+	}
+	cmd.Flags().Bool("all", false, "Generate DDL for all registered models")
+	cmd.Flags().Bool("force", false, "Overwrite existing DDL files")
+	cmd.AddCommand(newDDLDiffCommand(base))
+	return cmd
 }
 
-func init() {
-	CmdMakeDDL.Flags().Bool("all", false, "Generate DDL for all registered models")
-	CmdMakeDDL.Flags().Bool("force", false, "Overwrite existing DDL files")
-}
-
-func runMakeDDL(cmd *cobra.Command, args []string) error {
-	cfg := resolveConfig(cmd)
+func runMakeDDL(cmd *cobra.Command, args []string, base Config) error {
+	cfg := resolveConfig(cmd, base)
 	if cfg.DB == nil {
-		return fmt.Errorf("make ddl requires a database connection; call migrate.Setup with a valid *gorm.DB")
+		return fmt.Errorf("make ddl requires a database connection; pass a valid *gorm.DB to migrate.NewCommands")
 	}
 	if len(cfg.DDLModels) == 0 {
-		return fmt.Errorf("no DDL models registered; use migrate.WithDDLModels(...) during Setup")
+		return fmt.Errorf("no DDL models registered; use migrate.WithDDLModels(...) when building commands")
 	}
 
 	all, err := cmd.Flags().GetBool("all")
@@ -256,15 +258,4 @@ func compactStrings(values []string) []string {
 		result = append(result, value)
 	}
 	return result
-}
-
-func modelTypeName(value any) string {
-	if value == nil {
-		return ""
-	}
-	typ := reflect.TypeOf(value)
-	for typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	return typ.Name()
 }

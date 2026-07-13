@@ -6,14 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 func TestMakeDDLDiffDetectsDrift(t *testing.T) {
-	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
@@ -22,11 +20,11 @@ func TestMakeDDLDiffDetectsDrift(t *testing.T) {
 		t.Fatalf("open sqlite database: %v", err)
 	}
 
-	SetConfig(Config{
+	cfg := Config{
 		ProjectName: "example.com/testapp",
 		DB:          db,
 		DDLModels:   []any{&ddlUser{}},
-	})
+	}
 
 	if err := os.MkdirAll(filepath.Join(tmpDir, "database/ddl"), 0o755); err != nil {
 		t.Fatalf("mkdir ddl dir: %v", err)
@@ -35,14 +33,13 @@ func TestMakeDDLDiffDetectsDrift(t *testing.T) {
 		t.Fatalf("write stale ddl: %v", err)
 	}
 
-	err = executeMakeCommandWithError("ddl", "diff", "users")
+	err = executeMakeCommandWithError(cfg, "ddl", "diff", "users")
 	if !errors.Is(err, ErrDDLDiffFound) {
 		t.Fatalf("expected ErrDDLDiffFound, got %v", err)
 	}
 }
 
 func TestMakeDDLDiffPassesWhenCurrent(t *testing.T) {
-	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
@@ -51,11 +48,11 @@ func TestMakeDDLDiffPassesWhenCurrent(t *testing.T) {
 		t.Fatalf("open sqlite database: %v", err)
 	}
 
-	SetConfig(Config{
+	cfg := Config{
 		ProjectName: "example.com/testapp",
 		DB:          db,
 		DDLModels:   []any{&ddlUser{}},
-	})
+	}
 
 	expected, err := GenerateCreateTableDDL(db, &ddlUser{})
 	if err != nil {
@@ -69,7 +66,7 @@ func TestMakeDDLDiffPassesWhenCurrent(t *testing.T) {
 		t.Fatalf("write ddl: %v", err)
 	}
 
-	if err := executeMakeCommandWithError("ddl", "diff", "users"); err != nil {
+	if err := executeMakeCommandWithError(cfg, "ddl", "diff", "users"); err != nil {
 		t.Fatalf("expected no diff, got %v", err)
 	}
 }
@@ -85,21 +82,4 @@ func TestRenderDDLTextDiff(t *testing.T) {
 	if !strings.Contains(diff, "+  email text") {
 		t.Fatalf("diff should include inserted line, got:\n%s", diff)
 	}
-}
-
-func executeMakeCommandWithError(args ...string) error {
-	CmdMake.SilenceErrors = true
-	CmdMake.SilenceUsage = true
-	CmdMake.SetArgs(args)
-	return CmdMake.Execute()
-}
-
-type ddlUserDiff struct {
-	ID        int64     `gorm:"column:id;primaryKey;autoIncrement"`
-	Email     string    `gorm:"column:email;size:128;not null;uniqueIndex"`
-	CreatedAt time.Time `gorm:"column:created_at;not null"`
-}
-
-func (ddlUserDiff) TableName() string {
-	return "users"
 }

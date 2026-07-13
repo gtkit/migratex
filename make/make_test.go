@@ -6,33 +6,30 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
+	"github.com/gtkit/migratex/migration"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 func TestMakeModelGeneratesReferenceLayoutByDefault(t *testing.T) {
-	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
-	SetConfig(Config{
-		ProjectName: "example.com/testapp",
-	})
+	cfg := Config{ProjectName: "example.com/testapp"}
 
-	executeMakeCommand(t, "model", "user")
+	executeMakeCommand(t, cfg, "model", "user")
 
 	expectedFiles := []string{
 		filepath.Join(tmpDir, "internal/models/model.go"),
 		filepath.Join(tmpDir, "internal/models/doc.go"),
 		filepath.Join(tmpDir, "internal/models/user.go"),
-		filepath.Join(tmpDir, "internal/repository/user/repository.go"),
-		filepath.Join(tmpDir, "internal/repository/user/repository_util.go"),
+		filepath.Join(tmpDir, "internal/repository/user/user_i.go"),
+		filepath.Join(tmpDir, "internal/repository/user/user_util.go"),
 	}
 
 	for _, filePath := range expectedFiles {
@@ -48,22 +45,19 @@ func TestMakeModelGeneratesReferenceLayoutByDefault(t *testing.T) {
 		t.Fatalf("generated model should declare users table, got:\n%s", modelContent)
 	}
 
-	repositoryContent := readFile(t, filepath.Join(tmpDir, "internal/repository/user/repository_util.go"))
+	repositoryContent := readFile(t, filepath.Join(tmpDir, "internal/repository/user/user_util.go"))
 	if !strings.Contains(repositoryContent, `"example.com/testapp/internal/models"`) {
 		t.Fatalf("repository should import configured models path, got:\n%s", repositoryContent)
 	}
 }
 
 func TestMakeMigrationSupportsCustomDirectories(t *testing.T) {
-	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
-	SetConfig(Config{
-		ProjectName: "example.com/customapp",
-	})
+	cfg := Config{ProjectName: "example.com/customapp"}
 
-	executeMakeCommand(t,
+	executeMakeCommand(t, cfg,
 		"--model-dir", "internal/entities",
 		"--repository-dir", "internal/data/repositories",
 		"--migration-dir", "db/migrations",
@@ -72,108 +66,202 @@ func TestMakeMigrationSupportsCustomDirectories(t *testing.T) {
 
 	assertFileExists(t, filepath.Join(tmpDir, "internal/entities/model.go"))
 	assertFileExists(t, filepath.Join(tmpDir, "internal/entities/user.go"))
-	assertFileExists(t, filepath.Join(tmpDir, "internal/data/repositories/user/repository.go"))
-	assertFileExists(t, filepath.Join(tmpDir, "db/migrations/doc.go"))
+	assertFileExists(t, filepath.Join(tmpDir, "internal/data/repositories/user/user_i.go"))
 
-	migrations, err := filepath.Glob(filepath.Join(tmpDir, "db/migrations/*_create_users_table.go"))
-	if err != nil {
-		t.Fatalf("glob migration file: %v", err)
-	}
-	if len(migrations) != 1 {
-		t.Fatalf("expected exactly one generated migration, got %d", len(migrations))
-	}
-	assertGoFileParses(t, migrations[0])
+	migrationPath := globOneMigration(t, tmpDir, "db/migrations", "create_users_table")
+	assertMigrationFilenameFormat(t, migrationPath)
 
-	modelContent := readFile(t, filepath.Join(tmpDir, "internal/entities/user.go"))
-	if !strings.Contains(modelContent, "package entities") {
-		t.Fatalf("custom model directory should drive package name, got:\n%s", modelContent)
+	content := readFile(t, migrationPath)
+	if !strings.Contains(content, "-- +goose NO TRANSACTION") {
+		t.Fatalf("MySQL DDL migration must carry NO TRANSACTION annotation, got:\n%s", content)
 	}
-
-	migrationContent := readFile(t, migrations[0])
-	if !strings.Contains(migrationContent, `"example.com/customapp/internal/entities"`) {
-		t.Fatalf("migration should import custom models path, got:\n%s", migrationContent)
+	if !strings.Contains(content, "-- +goose Up") || !strings.Contains(content, "-- +goose Down") {
+		t.Fatalf("migration must contain paired Up/Down annotations, got:\n%s", content)
+	}
+	if !strings.Contains(content, "CREATE TABLE `users`") {
+		t.Fatalf("create migration should contain explicit CREATE TABLE SQL, got:\n%s", content)
+	}
+	if strings.Contains(content, "example.com/customapp") {
+		t.Fatalf("migration must not reference business packages, got:\n%s", content)
 	}
 }
 
-func TestMakeMigrationDropColumnMarksIrreversibleDown(t *testing.T) {
-	resetMakeTestState(t)
+func TestMakeMigrationCreatePassesLint(t *testing.T) {
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
-	SetConfig(Config{
-		ProjectName: "example.com/testapp",
-	})
+	executeMakeCommand(t, Config{ProjectName: "example.com/testapp"}, "migration", "create_users_table")
 
-	executeMakeCommand(t, "migration", "drop_column_email_from_users_table")
-
-	migrations, err := filepath.Glob(filepath.Join(tmpDir, "database/migrations/*_drop_column_email_from_users_table.go"))
+	report, err := migration.Lint(filepath.Join(tmpDir, "database/migrations"))
 	if err != nil {
-		t.Fatalf("glob migration file: %v", err)
+		t.Fatalf("lint: %v", err)
 	}
-	if len(migrations) != 1 {
-		t.Fatalf("expected exactly one generated migration, got %d", len(migrations))
-	}
-
-	content := readFile(t, migrations[0])
-	if !strings.Contains(content, `migration.Irreversible("fill in the column recreation`) {
-		t.Fatalf("drop column migration should require manual down logic, got:\n%s", content)
+	if len(report.Issues) != 0 {
+		t.Fatalf("generated create migration should pass lint, got %v", report.Issues)
 	}
 }
 
-func TestMakeMigrationAddWithAfterGeneratesRawSQL(t *testing.T) {
-	resetMakeTestState(t)
+func TestMakeMigrationDropColumnGeneratesSQLWithManualDown(t *testing.T) {
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
-	SetConfig(Config{ProjectName: "example.com/testapp"})
+	cfg := Config{ProjectName: "example.com/testapp"}
 
-	executeMakeCommand(t, "migration", "--after", "pay_channel", "add_pay_mch_id_to_orders_table")
+	executeMakeCommand(t, cfg, "migration", "drop_column_email_from_users_table")
 
-	migrations, err := filepath.Glob(filepath.Join(tmpDir, "database/migrations/*_add_pay_mch_id_to_orders_table.go"))
-	if err != nil {
-		t.Fatalf("glob migration file: %v", err)
+	migrationPath := globOneMigration(t, tmpDir, "database/migrations", "drop_column_email_from_users_table")
+	content := readFile(t, migrationPath)
+	if !strings.Contains(content, "ALTER TABLE `users` DROP COLUMN `email`;") {
+		t.Fatalf("drop column migration should contain explicit DROP COLUMN SQL, got:\n%s", content)
 	}
-	if len(migrations) != 1 {
-		t.Fatalf("expected exactly one generated migration, got %d", len(migrations))
-	}
-	assertGoFileParses(t, migrations[0])
-
-	content := readFile(t, migrations[0])
-	if !strings.Contains(content, "ALTER TABLE `orders` ADD COLUMN `pay_mch_id`") {
-		t.Fatalf("expected raw SQL ADD COLUMN, got:\n%s", content)
-	}
-	if !strings.Contains(content, "AFTER `pay_channel`") {
-		t.Fatalf("expected AFTER clause, got:\n%s", content)
-	}
-	if strings.Contains(content, "AddColumn(") {
-		t.Fatalf("raw SQL stub should not use Migrator().AddColumn, got:\n%s", content)
+	if !strings.Contains(content, "ADD COLUMN") {
+		t.Fatalf("down section should guide manual column recreation, got:\n%s", content)
 	}
 }
 
-func TestMakeMigrationAddWithoutAfterUsesMigratorStub(t *testing.T) {
-	resetMakeTestState(t)
+func TestMakeMigrationUpdateGeneratesEmptyUpCaughtByLint(t *testing.T) {
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
-	SetConfig(Config{ProjectName: "example.com/testapp"})
+	cfg := Config{ProjectName: "example.com/testapp"}
 
-	executeMakeCommand(t, "migration", "add_email_to_users_table")
+	executeMakeCommand(t, cfg, "migration", "update_users_table")
 
-	migrations, err := filepath.Glob(filepath.Join(tmpDir, "database/migrations/*_add_email_to_users_table.go"))
+	migrationPath := globOneMigration(t, tmpDir, "database/migrations", "update_users_table")
+	content := readFile(t, migrationPath)
+	if strings.Contains(content, "TODO") {
+		t.Fatalf("update migration must not contain TODO markers, got:\n%s", content)
+	}
+	if strings.Contains(content, "AutoMigrate") {
+		t.Fatalf("update migration must not use AutoMigrate, got:\n%s", content)
+	}
+
+	// 未补全的 update 迁移必须被 lint 以 empty_up 拦截，防止执行半成品.
+	report, err := migration.Lint(filepath.Join(tmpDir, "database/migrations"))
 	if err != nil {
-		t.Fatalf("glob migration file: %v", err)
+		t.Fatalf("lint: %v", err)
 	}
-	if len(migrations) != 1 {
-		t.Fatalf("expected exactly one generated migration, got %d", len(migrations))
+	found := false
+	for _, issue := range report.Issues {
+		if issue.Code == "empty_up" {
+			found = true
+			break
+		}
 	}
-	content := readFile(t, migrations[0])
-	if !strings.Contains(content, "AddColumn(") {
-		t.Fatalf("default add (no --after) should use Migrator().AddColumn, got:\n%s", content)
+	if !found {
+		t.Fatalf("unfilled update migration should be caught by lint as empty_up, got %v", report.Issues)
+	}
+}
+
+func TestMakeMigrationAddRequiresType(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	err := executeMakeCommandWithError(cfg, "migration", "add_email_to_users_table")
+	if err == nil || !strings.Contains(err.Error(), "--type") {
+		t.Fatalf("expected missing --type error, got: %v", err)
+	}
+
+	migrations, globErr := filepath.Glob(filepath.Join(tmpDir, "database/migrations/*_add_email_to_users_table.sql"))
+	if globErr != nil {
+		t.Fatalf("glob migration file: %v", globErr)
+	}
+	if len(migrations) != 0 {
+		t.Fatalf("expected no migration file to be generated without --type, got %v", migrations)
+	}
+}
+
+func TestMakeMigrationAddGeneratesCompleteSQL(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	executeMakeCommand(t, cfg, "migration", "--type", "INTEGER", "--not-null", "--default", "0", "add_age_to_users_table")
+
+	migrationPath := globOneMigration(t, tmpDir, "database/migrations", "add_age_to_users_table")
+	assertMigrationFilenameFormat(t, migrationPath)
+
+	content := readFile(t, migrationPath)
+	if !strings.Contains(content, "ALTER TABLE `users` ADD COLUMN `age` INTEGER NOT NULL DEFAULT 0;") {
+		t.Fatalf("expected complete ALTER SQL in Up section, got:\n%s", content)
+	}
+	if !strings.Contains(content, "ALTER TABLE `users` DROP COLUMN `age`;") {
+		t.Fatalf("expected reverse DROP COLUMN in Down section, got:\n%s", content)
+	}
+	if strings.Contains(content, "IF NOT EXISTS") || strings.Contains(content, "HasColumn") {
+		t.Fatalf("migration must not contain idempotency guards, got:\n%s", content)
+	}
+
+	report, err := migration.Lint(filepath.Join(tmpDir, "database/migrations"))
+	if err != nil {
+		t.Fatalf("lint: %v", err)
+	}
+	if len(report.Issues) != 0 {
+		t.Fatalf("generated add migration should pass lint, got %v", report.Issues)
+	}
+}
+
+func TestMakeMigrationAddWithMySQLSpecificClauses(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	executeMakeCommand(t, cfg, "migration",
+		"--type", "VARCHAR(64)", "--not-null", "--default", "''",
+		"--comment", "支付商户号", "--after", "pay_channel",
+		"add_pay_mch_id_to_orders_table",
+	)
+
+	migrationPath := globOneMigration(t, tmpDir, "database/migrations", "add_pay_mch_id_to_orders_table")
+	content := readFile(t, migrationPath)
+	if !strings.Contains(content, "ALTER TABLE `orders` ADD COLUMN `pay_mch_id` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '支付商户号' AFTER `pay_channel`;") {
+		t.Fatalf("expected complete MySQL ALTER SQL, got:\n%s", content)
+	}
+}
+
+func TestMakeMigrationRejectsAddFlagsForOtherActions(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	err := executeMakeCommandWithError(cfg, "migration", "--type", "INTEGER", "create_users_table")
+	if err == nil || !strings.Contains(err.Error(), "only valid for add_*") {
+		t.Fatalf("expected add-only flag rejection, got: %v", err)
+	}
+}
+
+func TestNextMigrationVersionUsesUTCTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
+
+	if got := nextMigrationVersion(dir, now); got != "20260713153045" {
+		t.Fatalf("expected timestamp version, got %s", got)
+	}
+}
+
+func TestNextMigrationVersionIsStrictlyMonotonic(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
+
+	// 同秒冲突：目录已有相同版本 → 取最大版本 +1.
+	writeFileForTest(t, dir, "20260713153045_create_users_table.sql", "x")
+	if got := nextMigrationVersion(dir, now); got != "20260713153046" {
+		t.Fatalf("same-second collision should bump to max+1, got %s", got)
+	}
+
+	// 目录最大版本领先于当前时间（时钟回拨）→ 仍然递增.
+	writeFileForTest(t, dir, "20270101000000_create_orders_table.sql", "x")
+	if got := nextMigrationVersion(dir, now); got != "20270101000001" {
+		t.Fatalf("clock rollback should still be monotonic, got %s", got)
 	}
 }
 
 func TestMakeDDLGeneratesSQLFile(t *testing.T) {
-	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
 
@@ -182,13 +270,13 @@ func TestMakeDDLGeneratesSQLFile(t *testing.T) {
 		t.Fatalf("open sqlite database: %v", err)
 	}
 
-	SetConfig(Config{
+	cfg := Config{
 		ProjectName: "example.com/testapp",
 		DB:          db,
 		DDLModels:   []any{&ddlUser{}},
-	})
+	}
 
-	executeMakeCommand(t, "ddl", "users")
+	executeMakeCommand(t, cfg, "ddl", "users")
 
 	ddlPath := filepath.Join(tmpDir, "database/ddl/create_users_table.sql")
 	assertFileExists(t, ddlPath)
@@ -206,41 +294,69 @@ func TestMakeDDLGeneratesSQLFile(t *testing.T) {
 	}
 }
 
-func resetMakeTestState(t *testing.T) {
-	t.Helper()
-	SetConfig(defaultConfig())
-	resetCommandTree(CmdMake)
-}
+func TestNewCommandInstancesAreIsolated(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
 
-func resetCommandTree(cmd *cobra.Command) {
-	cmd.SetArgs(nil)
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	resetFlagSet(cmd.Flags())
-	resetFlagSet(cmd.PersistentFlags())
-	for _, child := range cmd.Commands() {
-		resetCommandTree(child)
+	executeMakeCommand(t, Config{ProjectName: "example.com/appa", MigrationDir: "a/migrations"},
+		"migration", "update_users_table")
+	executeMakeCommand(t, Config{ProjectName: "example.com/appb", MigrationDir: "b/migrations"},
+		"migration", "update_orders_table")
+
+	aFiles, err := filepath.Glob(filepath.Join(tmpDir, "a/migrations/*_update_users_table.sql"))
+	if err != nil || len(aFiles) != 1 {
+		t.Fatalf("expected instance A migration in a/migrations, got %v (err=%v)", aFiles, err)
+	}
+	bFiles, err := filepath.Glob(filepath.Join(tmpDir, "b/migrations/*_update_orders_table.sql"))
+	if err != nil || len(bFiles) != 1 {
+		t.Fatalf("expected instance B migration in b/migrations, got %v (err=%v)", bFiles, err)
 	}
 }
 
-func resetFlagSet(fs *pflag.FlagSet) {
-	if fs == nil {
-		return
+var migrationFilenameFormat = regexp.MustCompile(`^\d{14,}_[a-z0-9_]+\.sql$`)
+
+func assertMigrationFilenameFormat(t *testing.T, path string) {
+	t.Helper()
+	base := filepath.Base(path)
+	if !migrationFilenameFormat.MatchString(base) {
+		t.Fatalf("migration filename must be <14+ digit version>_<name>.sql, got %s", base)
 	}
-	fs.VisitAll(func(flag *pflag.Flag) {
-		_ = flag.Value.Set(flag.DefValue)
-		flag.Changed = false
-	})
 }
 
-func executeMakeCommand(t *testing.T, args ...string) {
+func globOneMigration(t *testing.T, tmpDir, migrationDir, suffix string) string {
 	t.Helper()
-	CmdMake.SilenceErrors = true
-	CmdMake.SilenceUsage = true
-	CmdMake.SetArgs(args)
-	if err := CmdMake.Execute(); err != nil {
+	files, err := filepath.Glob(filepath.Join(tmpDir, migrationDir, "*_"+suffix+".sql"))
+	if err != nil {
+		t.Fatalf("glob migration file: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("expected exactly one generated migration for %s, got %v", suffix, files)
+	}
+	return files[0]
+}
+
+func writeFileForTest(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+}
+
+func executeMakeCommand(t *testing.T, cfg Config, args ...string) {
+	t.Helper()
+	if err := executeMakeCommandWithError(cfg, args...); err != nil {
 		t.Fatalf("execute make command %q: %v", strings.Join(args, " "), err)
 	}
+}
+
+func executeMakeCommandWithError(cfg Config, args ...string) error {
+	cmd := NewCommand(cfg)
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(args)
+	return cmd.Execute()
 }
 
 func chdirForTest(t *testing.T, dir string) {

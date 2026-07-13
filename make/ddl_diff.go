@@ -19,25 +19,26 @@ type ddlDiff struct {
 	Diff     string
 }
 
-var CmdMakeDDLDiff = &cobra.Command{
-	Use:   "diff [model ...]",
-	Short: "Compare generated strict DDL with existing DDL files",
-	Args:  cobra.ArbitraryArgs,
-	RunE:  runMakeDDLDiff,
+func newDDLDiffCommand(base Config) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "diff [model ...]",
+		Short: "Compare generated strict DDL with existing DDL files",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMakeDDLDiff(cmd, args, base)
+		},
+	}
+	cmd.Flags().Bool("all", false, "Diff all registered models")
+	return cmd
 }
 
-func init() {
-	CmdMakeDDLDiff.Flags().Bool("all", false, "Diff all registered models")
-	CmdMakeDDL.AddCommand(CmdMakeDDLDiff)
-}
-
-func runMakeDDLDiff(cmd *cobra.Command, args []string) error {
-	cfg := resolveConfig(cmd)
+func runMakeDDLDiff(cmd *cobra.Command, args []string, base Config) error {
+	cfg := resolveConfig(cmd, base)
 	if cfg.DB == nil {
-		return fmt.Errorf("make ddl diff requires a database connection; call migrate.Setup with a valid *gorm.DB")
+		return fmt.Errorf("make ddl diff requires a database connection; pass a valid *gorm.DB to migrate.NewCommands")
 	}
 	if len(cfg.DDLModels) == 0 {
-		return fmt.Errorf("no DDL models registered; use migrate.WithDDLModels(...) during Setup")
+		return fmt.Errorf("no DDL models registered; use migrate.WithDDLModels(...) when building commands")
 	}
 
 	all, err := cmd.Flags().GetBool("all")

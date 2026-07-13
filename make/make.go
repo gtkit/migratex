@@ -55,24 +55,27 @@ type Model struct {
 //go:embed stubs
 var stubsFS embed.FS
 
-// CmdMake 说明 cobra 命令.
-var CmdMake = &cobra.Command{
-	Use:   "make",
-	Short: "Generate file and code",
-}
+// NewCommand 构建 make 命令树，base 为生成配置（零值字段回退到内置默认值）.
+// 返回的命令树持有自身配置副本，多次调用互不影响.
+func NewCommand(base Config) *cobra.Command {
+	base = normalizeConfig(base)
 
-func init() {
-	CmdMake.PersistentFlags().String("model-dir", "", "Override model output directory")
-	CmdMake.PersistentFlags().String("repository-dir", "", "Override repository output directory")
-	CmdMake.PersistentFlags().String("migration-dir", "", "Override migration output directory")
-	CmdMake.PersistentFlags().String("ddl-dir", "", "Override DDL output directory")
+	root := &cobra.Command{
+		Use:   "make",
+		Short: "Generate file and code",
+	}
+	root.PersistentFlags().String("model-dir", "", "Override model output directory")
+	root.PersistentFlags().String("repository-dir", "", "Override repository output directory")
+	root.PersistentFlags().String("migration-dir", "", "Override migration output directory")
+	root.PersistentFlags().String("ddl-dir", "", "Override DDL output directory")
 
-	CmdMake.AddCommand(
-		CmdMakeCMD,
-		CmdMakeModel,
-		CmdMakeMigration,
-		CmdMakeDDL,
+	root.AddCommand(
+		newCMDCommand(base),
+		newModelCommand(base),
+		newMigrationCommand(base),
+		newDDLCommand(base),
 	)
+	return root
 }
 
 // makeModelFromString 格式化用户输入的内容.

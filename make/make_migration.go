@@ -2,6 +2,9 @@ package make
 
 import (
 	"fmt"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -9,27 +12,38 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var CmdMakeMigration = &cobra.Command{
-	Use:   "migration",
-	Short: "Create a migration file, example: make migration add_users_table",
-	RunE:  runMakeMigration,
-	Args:  cobra.ExactArgs(1),
+func newMigrationCommand(base Config) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "migration",
+		Short: "Create a migration file, example: make migration add_users_table",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMakeMigration(cmd, args, base)
+		},
+	}
+
+	// add_* 迁移生成原生 SQL，列定义必须在生成时给全：--type 必填。
+	cmd.Flags().String("type", "", "For add_* migrations (required): SQL column type, e.g. 'VARCHAR(64)'")
+	cmd.Flags().Bool("not-null", false, "For add_* migrations: mark the new column NOT NULL")
+	cmd.Flags().String("default", "", `For add_* migrations: SQL default expression, injected verbatim (quote strings, e.g. --default "''")`)
+	cmd.Flags().String("comment", "", "For add_* migrations: column comment")
+	cmd.Flags().String("after", "", "For add_* migrations: place the new column AFTER this column")
+
+	return cmd
 }
 
-func init() {
-	// --after 仅对 add 操作生效：指定后改用 raw SQL stub，并把新列放在该列之后
-	// （MySQL AFTER 语义；GORM Migrator().AddColumn 无法指定列顺序）。
-	CmdMakeMigration.Flags().String("after", "", "For `add_*` migrations: place the new column AFTER this column (generates a raw SQL ALTER stub)")
-}
-
-func runMakeMigration(cmd *cobra.Command, args []string) error {
-	cfg := resolveConfig(cmd)
+func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
+	cfg := resolveConfig(cmd, base)
 	action, objectName, tableName, columnName, err := parseMigrationName(args[0])
 	if err != nil {
 		return err
 	}
 
-	timeStr := time.Now().UTC().Format("2006_01_02_150405")
+	addOpts, err := parseAddColumnFlags(cmd, action)
+	if err != nil {
+		return err
+	}
+
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, action, tableName, columnName))
 
 	if action == "create" {
@@ -38,30 +52,135 @@ func runMakeMigration(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if err := ensureMigrationSupportFiles(cfg, model); err != nil {
-		return err
-	}
-
-	fileName := timeStr + "_" + args[0]
+	fileName := nextMigrationVersion(cfg.MigrationDir, time.Now().UTC()) + "_" + args[0]
 	filePath := migrationFilePath(cfg, fileName)
 
-	extra := map[string]string{"{{FileName}}": fileName}
-	stubName := migrationStubName(action, objectName)
-	// add 操作指定了 --after 时改用 raw SQL stub，以支持 MySQL 的 AFTER 列定位。
-	if after, _ := cmd.Flags().GetString("after"); action == "add" && after != "" {
-		stubName = "migration_add_raw"
-		extra["{{AfterColumnName}}"] = after
+	extra := map[string]string{}
+	if action == "add" {
+		sql, err := addOpts.buildSQL(tableName, columnName)
+		if err != nil {
+			return err
+		}
+		extra["{{AddColumnSQL}}"] = sql
 	}
-	if err := createFileFromStub(filePath, stubName, model, writeFailIfExists, extra); err != nil {
+	if err := createFileFromStub(filePath, migrationStubName(action, objectName), model, writeFailIfExists, extra); err != nil {
 		return err
 	}
 
-	console.Success("Migration file created. After modifying it, use `migrate up` to run.")
+	console.Success("Migration file created. After reviewing it, run `migrate up`.")
 	return nil
 }
 
-func ensureMigrationSupportFiles(cfg Config, model Model) error {
-	return createFileFromStub(migrationDocFilePath(cfg), "migration_doc", model, writeSkipIfExists)
+// migrationVersionPattern 匹配迁移文件名的纯数字版本前缀。
+var migrationVersionPattern = regexp.MustCompile(`^(\d+)_.+\.sql$`)
+
+// nextMigrationVersion 生成严格大于目录现有最大版本的纯数字版本号（UTC 时间戳格式）。
+// goose 按文件名第一个下划线前的数字解析版本，同秒生成或时钟回拨时取现有最大版本 +1。
+func nextMigrationVersion(dir string, now time.Time) string {
+	candidate, _ := strconv.ParseInt(now.Format("20060102150405"), 10, 64)
+	if maxVersion := maxExistingVersion(dir); candidate <= maxVersion {
+		candidate = maxVersion + 1
+	}
+	return strconv.FormatInt(candidate, 10)
+}
+
+// maxExistingVersion 返回目录中现有迁移文件的最大版本号；目录不存在或无迁移返回 0。
+func maxExistingVersion(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var maxVersion int64
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		match := migrationVersionPattern.FindStringSubmatch(entry.Name())
+		if match == nil {
+			continue
+		}
+		if version, parseErr := strconv.ParseInt(match[1], 10, 64); parseErr == nil && version > maxVersion {
+			maxVersion = version
+		}
+	}
+	return maxVersion
+}
+
+// addColumnOptions 描述 add_* 迁移的列定义参数。
+type addColumnOptions struct {
+	columnType string
+	notNull    bool
+	defaultVal string
+	hasDefault bool
+	comment    string
+	after      string
+}
+
+func parseAddColumnFlags(cmd *cobra.Command, action string) (addColumnOptions, error) {
+	opts := addColumnOptions{
+		columnType: strings.TrimSpace(readStringFlag(cmd, "type")),
+		defaultVal: strings.TrimSpace(readStringFlag(cmd, "default")),
+		comment:    strings.TrimSpace(readStringFlag(cmd, "comment")),
+		after:      strings.TrimSpace(readStringFlag(cmd, "after")),
+	}
+	notNull, err := cmd.Flags().GetBool("not-null")
+	if err != nil {
+		return addColumnOptions{}, err
+	}
+	opts.notNull = notNull
+	opts.hasDefault = cmd.Flags().Changed("default")
+
+	if action != "add" {
+		if opts.columnType != "" || opts.notNull || opts.hasDefault || opts.comment != "" || opts.after != "" {
+			return addColumnOptions{}, fmt.Errorf("--type/--not-null/--default/--comment/--after are only valid for add_* migrations, got action %q", action)
+		}
+		return opts, nil
+	}
+
+	if opts.columnType == "" {
+		return addColumnOptions{}, fmt.Errorf("add_* migrations require --type (e.g. --type 'VARCHAR(64)'); refusing to generate an incomplete migration")
+	}
+	if opts.hasDefault && opts.defaultVal == "" {
+		return addColumnOptions{}, fmt.Errorf(`--default requires a SQL expression; for an empty string default use --default "''"`)
+	}
+	return opts, nil
+}
+
+var sqlIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// buildSQL 组装完整可执行的 MySQL ADD COLUMN 语句（迁移引擎当前仅支持 MySQL）。
+func (o addColumnOptions) buildSQL(tableName, columnName string) (string, error) {
+	for _, ident := range []string{tableName, columnName} {
+		if !sqlIdentPattern.MatchString(ident) {
+			return "", fmt.Errorf("invalid SQL identifier %q parsed from migration name", ident)
+		}
+	}
+	if o.after != "" && !sqlIdentPattern.MatchString(o.after) {
+		return "", fmt.Errorf("invalid SQL identifier %q for --after", o.after)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "ALTER TABLE `%s` ADD COLUMN `%s` %s", tableName, columnName, o.columnType)
+	if o.notNull {
+		b.WriteString(" NOT NULL")
+	}
+	if o.hasDefault {
+		b.WriteString(" DEFAULT ")
+		b.WriteString(o.defaultVal)
+	}
+	if o.comment != "" {
+		fmt.Fprintf(&b, " COMMENT '%s'", escapeSQLString(o.comment))
+	}
+	if o.after != "" {
+		fmt.Fprintf(&b, " AFTER `%s`", o.after)
+	}
+	return b.String(), nil
+}
+
+// escapeSQLString 转义单引号字符串字面量内容（MySQL COMMENT 用）。
+func escapeSQLString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, "'", "''")
 }
 
 func parseMigrationName(arg string) (action, objectName, tableName, columnName string, err error) {

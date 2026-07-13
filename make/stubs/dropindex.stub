@@ -1,23 +1,7 @@
-package migrations
+-- +goose NO TRANSACTION
 
-import (
-	"{{ModelsImportPath}}"
-	"gorm.io/gorm"
+-- +goose Up
+ALTER TABLE `{{TableName}}` DROP INDEX `{{ColumnName}}`;
 
-	"github.com/gtkit/migratex/migration"
-)
-
-func init() {
-	up := func(db *gorm.DB) error {
-		if !db.Migrator().HasIndex(&{{ModelPackageName}}.{{StructName}}{}, "{{StructFieldName}}") {
-			return nil
-		}
-		return db.Migrator().DropIndex(&{{ModelPackageName}}.{{StructName}}{}, "{{StructFieldName}}")
-	}
-
-	down := func(db *gorm.DB) error {
-		return migration.Irreversible("fill in the index recreation for {{FileName}} manually")
-	}
-
-	migration.Add("{{FileName}}", up, down)
-}
+-- +goose Down
+-- 在此填写 ADD INDEX 语句以支持回滚（需与原索引定义完全一致）。

@@ -1,20 +1,12 @@
-package migrations
+-- +goose NO TRANSACTION
 
-import (
-	"{{ModelsImportPath}}"
-	"gorm.io/gorm"
+-- 在执行 migrate up 前补充业务列；文件一旦执行，不再修改。
+-- +goose Up
+CREATE TABLE `{{TableName}}` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL
+);
 
-	"github.com/gtkit/migratex/migration"
-)
-
-func init() {
-	up := func(db *gorm.DB) error {
-		return db.Migrator().CreateTable(&{{ModelPackageName}}.{{StructName}}{})
-	}
-
-	down := func(db *gorm.DB) error {
-		return db.Migrator().DropTable(&{{ModelPackageName}}.{{StructName}}{})
-	}
-
-	migration.Add("{{FileName}}", up, down)
-}
+-- +goose Down
+DROP TABLE `{{TableName}}`;

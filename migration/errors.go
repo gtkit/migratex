@@ -1,17 +1,14 @@
 package migration
 
-import (
-	"errors"
-	"fmt"
+import "errors"
+
+var (
+	// ErrInvalidArgument 表示调用方传入了非法参数（nil db、非法版本号等）。
+	ErrInvalidArgument = errors.New("migratex: invalid argument")
+
+	// ErrUnsupportedDatabase 表示当前数据库方言不受支持。
+	ErrUnsupportedDatabase = errors.New("migratex: unsupported database")
+
+	// ErrLintFailed 表示 lint 发现了至少一个错误级问题。
+	ErrLintFailed = errors.New("migratex: migration lint failed")
 )
-
-// ErrIrreversible 表示当前 migration 的回滚逻辑需要人工补全。
-var ErrIrreversible = errors.New("irreversible migration")
-
-// Irreversible 返回一个带详细说明的不可逆 migration 错误。
-func Irreversible(details string) error {
-	if details == "" {
-		details = "manual down migration is required"
-	}
-	return fmt.Errorf("%w: %s", ErrIrreversible, details)
-}

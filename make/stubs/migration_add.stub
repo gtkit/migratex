@@ -1,27 +1,7 @@
-package migrations
+-- +goose NO TRANSACTION
 
-import (
-	"{{ModelsImportPath}}"
-	"gorm.io/gorm"
+-- +goose Up
+{{AddColumnSQL}};
 
-	"github.com/gtkit/migratex/migration"
-)
-
-func init() {
-	up := func(db *gorm.DB) error {
-		// Adjust {{StructFieldName}} if the struct field name differs from the migration token.
-		if db.Migrator().HasColumn(&{{ModelPackageName}}.{{StructName}}{}, "{{StructFieldName}}") {
-			return nil
-		}
-		return db.Migrator().AddColumn(&{{ModelPackageName}}.{{StructName}}{}, "{{StructFieldName}}")
-	}
-
-	down := func(db *gorm.DB) error {
-		if !db.Migrator().HasColumn(&{{ModelPackageName}}.{{StructName}}{}, "{{ColumnName}}") {
-			return nil
-		}
-		return db.Migrator().DropColumn(&{{ModelPackageName}}.{{StructName}}{}, "{{ColumnName}}")
-	}
-
-	migration.Add("{{FileName}}", up, down)
-}
+-- +goose Down
+ALTER TABLE `{{TableName}}` DROP COLUMN `{{ColumnName}}`;

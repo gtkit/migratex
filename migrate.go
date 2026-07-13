@@ -2,426 +2,523 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gtkit/migratex/make"
 	"github.com/gtkit/migratex/migration"
+	"github.com/pressly/goose/v3"
 	"gorm.io/gorm"
 
 	"github.com/spf13/cobra"
 )
 
-// Config 迁移配置.
-type Config struct {
-	// ProjectName 项目名称，用于代码生成.
-	ProjectName string
+// Commands 是构建好的命令树集合.
+// Migrate 对应 `migrate` 命令（up/down/down-to/reset/status/pretend/fresh/lint），
+// Make 对应 `make` 命令（model/migration/ddl/cmd）.
+// 调用方按需挂载：生产二进制可只挂 Migrate，把代码生成排除在外.
+type Commands struct {
+	Migrate *cobra.Command
+	Make    *cobra.Command
+}
 
-	// DB 数据库连接.
-	DB *gorm.DB
-
-	// MigrationDir 迁移文件目录（默认 "database/migrations"）.
-	MigrationDir string
-
-	// ModelDir model 文件目录（默认 "internal/models"）.
-	ModelDir string
-
-	// RepositoryDir repository 文件目录（默认 "internal/repository"）.
-	RepositoryDir string
-
-	// DDLDir DDL 文件输出目录（默认 "database/ddl"）.
-	DDLDir string
-
-	// Timeout 迁移操作超时时间（默认 5 分钟）.
-	Timeout time.Duration
-
-	// LockName 迁移锁名称（默认 "migrate_lock"）.
-	// 当同一数据库被多个项目共用时，不同项目应使用不同的锁名称.
-	LockName string
-
-	// Logger 自定义日志实现.
-	// 传入 nil 时使用默认的 stdout 日志.
-	Logger migration.Logger
-
-	// DDLModels 用于 make ddl 的模型注册表。
-	DDLModels []any
+// config 迁移配置（仅通过 Option 设置）.
+type config struct {
+	projectName   string
+	db            *gorm.DB
+	migrationDir  string
+	modelDir      string
+	repositoryDir string
+	ddlDir        string
+	timeout       time.Duration
+	logger        migration.Logger
+	ddlModels     []any
 }
 
 // Option 配置选项函数.
-type Option func(*Config)
+// 非法输入（空字符串、非正时长）会被忽略并保留默认值.
+type Option func(*config)
 
-// WithProjectName 设置项目名称.
+// WithProjectName 设置项目名称（module path），用于代码生成的 import 路径.
 func WithProjectName(name string) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if name != "" {
-			c.ProjectName = name
+			c.projectName = name
 		}
 	}
 }
 
-// WithMigrationDir 设置迁移文件目录.
+// WithMigrationDir 设置迁移文件目录（默认 "database/migrations"）.
 func WithMigrationDir(dir string) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if dir != "" {
-			c.MigrationDir = filepath.Clean(dir)
+			c.migrationDir = filepath.Clean(dir)
 		}
 	}
 }
 
-// WithModelDir 设置 model 生成目录。
+// WithModelDir 设置 model 生成目录（默认 "internal/models"）.
 func WithModelDir(dir string) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if dir != "" {
-			c.ModelDir = filepath.Clean(dir)
+			c.modelDir = filepath.Clean(dir)
 		}
 	}
 }
 
-// WithRepositoryDir 设置 repository 生成目录。
+// WithRepositoryDir 设置 repository 生成目录（默认 "internal/repository"）.
 func WithRepositoryDir(dir string) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if dir != "" {
-			c.RepositoryDir = filepath.Clean(dir)
+			c.repositoryDir = filepath.Clean(dir)
 		}
 	}
 }
 
-// WithDDLDir 设置 DDL 输出目录。
+// WithDDLDir 设置 DDL 输出目录（默认 "database/ddl"）.
 func WithDDLDir(dir string) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if dir != "" {
-			c.DDLDir = filepath.Clean(dir)
+			c.ddlDir = filepath.Clean(dir)
 		}
 	}
 }
 
-// WithTimeout 设置迁移操作超时.
+// WithTimeout 设置迁移操作超时（默认 5 分钟）.
+// 超时同时决定 MySQL advisory lock 的最长等待时间.
 func WithTimeout(d time.Duration) Option {
-	return func(c *Config) {
+	return func(c *config) {
 		if d > 0 {
-			c.Timeout = d
-		}
-	}
-}
-
-// WithLockName 设置迁移锁名称.
-// 当同一数据库被多个项目共用时，不同项目应使用不同的锁名称避免互相阻塞.
-func WithLockName(name string) Option {
-	return func(c *Config) {
-		if name != "" {
-			c.LockName = name
+			c.timeout = d
 		}
 	}
 }
 
 // WithLogger 设置结构化日志实现.
-// 传入 nil 时使用默认的 stdout 日志.
-// 生产环境推荐注入 zerolog/zap 等实现.
+// 传入 nil 时使用默认的 stdout 日志；生产环境推荐注入 zerolog/zap 等实现.
 func WithLogger(l migration.Logger) Option {
-	return func(c *Config) {
-		c.Logger = l
+	return func(c *config) {
+		if l != nil {
+			c.logger = l
+		}
 	}
 }
 
-// WithDDLModels 注册可用于 make ddl 的 GORM 模型。
+// WithDDLModels 注册可用于 make ddl 的 GORM 模型.
 func WithDDLModels(models ...any) Option {
-	return func(c *Config) {
-		c.DDLModels = append(c.DDLModels, models...)
+	return func(c *config) {
+		c.ddlModels = append(c.ddlModels, models...)
 	}
 }
 
 // defaultConfig 返回默认配置.
-func defaultConfig() *Config {
-	return &Config{
-		ProjectName:   "project_name",
-		MigrationDir:  "database/migrations",
-		ModelDir:      "internal/models",
-		RepositoryDir: "internal/repository",
-		DDLDir:        "database/ddl",
-		Timeout:       5 * time.Minute,
-		LockName:      "migrate_lock",
+func defaultConfig() *config {
+	return &config{
+		projectName:   "project_name",
+		migrationDir:  "database/migrations",
+		modelDir:      "internal/models",
+		repositoryDir: "internal/repository",
+		ddlDir:        "database/ddl",
+		timeout:       5 * time.Minute,
+		logger:        migration.DefaultLogger(),
 	}
 }
 
-// app 全局配置实例（由 Setup 初始化）.
-var app *Config
-
-// Setup 初始化迁移工具.
-// 必须在使用任何迁移命令之前调用.
-func Setup(db *gorm.DB, opts ...Option) error {
+// NewCommands 构建迁移与代码生成命令树.
+// db 为 nil 时返回 migration.ErrInvalidArgument；
+// 迁移执行引擎当前仅支持 MySQL，其他方言返回 migration.ErrUnsupportedDatabase.
+// 每次调用返回独立的命令树，同一进程内多次调用互不影响.
+//
+// 并发安全：读类命令（status/pretend/lint）不获取迁移锁，可与迁移并行执行；
+// 写类命令（up/down/down-to/reset/fresh）之间由 MySQL advisory lock 互斥.
+func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 	if db == nil {
-		return fmt.Errorf("migrate: database connection is required")
+		return nil, fmt.Errorf("%w: database connection is required", migration.ErrInvalidArgument)
+	}
+	if name := db.Name(); name != "mysql" {
+		return nil, fmt.Errorf("%w: dialect %q (the migration engine currently supports mysql only)", migration.ErrUnsupportedDatabase, name)
 	}
 
 	cfg := defaultConfig()
-	cfg.DB = db
-
+	cfg.db = db
 	for _, opt := range opts {
 		opt(cfg)
 	}
 
-	app = cfg
-
-	make.SetConfig(make.Config{
-		ProjectName:   cfg.ProjectName,
-		ModelDir:      cfg.ModelDir,
-		RepositoryDir: cfg.RepositoryDir,
-		MigrationDir:  cfg.MigrationDir,
-		DDLDir:        cfg.DDLDir,
-		DB:            cfg.DB,
-		DDLModels:     cfg.DDLModels,
-	})
-
-	return nil
-}
-
-// mustApp 获取配置，未初始化时 panic（仅在 cobra.Command.Run 中使用）.
-func mustApp() *Config {
-	if app == nil {
-		panic("migrate: Setup() must be called before using migration commands")
-	}
-	return app
-}
-
-// newMigrator 创建 Migrator 实例.
-func newMigrator() *migration.Migrator {
-	cfg := mustApp()
-
-	var opts []migration.MigratorOption
-	if cfg.LockName != "" {
-		opts = append(opts, migration.WithLockName(cfg.LockName))
-	}
-	if cfg.Logger != nil {
-		opts = append(opts, migration.WithLogger(cfg.Logger))
-	}
-
-	return migration.NewMigrator(cfg.MigrationDir, cfg.DB, opts...)
+	return &Commands{
+		Migrate: newMigrateCommand(cfg),
+		Make: make.NewCommand(make.Config{
+			ProjectName:   cfg.projectName,
+			ModelDir:      cfg.modelDir,
+			RepositoryDir: cfg.repositoryDir,
+			MigrationDir:  cfg.migrationDir,
+			DDLDir:        cfg.ddlDir,
+			DB:            cfg.db,
+			DDLModels:     cfg.ddlModels,
+		}),
+	}, nil
 }
 
 // newContext 创建带超时的 context.
-func newContext() (context.Context, context.CancelFunc) {
-	cfg := mustApp()
-	return context.WithTimeout(context.Background(), cfg.Timeout)
+func newContext(cfg *config) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), cfg.timeout)
 }
 
-// --- Cobra Commands ---
+// newMigrateCommand 构建 migrate 命令树.
+func newMigrateCommand(cfg *config) *cobra.Command {
+	root := &cobra.Command{
+		Use:   "migrate",
+		Short: "Run database migration",
+	}
 
-// CmdMigrate 迁移根命令.
-var CmdMigrate = &cobra.Command{
-	Use:   "migrate",
-	Short: "Run database migration",
+	up := &cobra.Command{
+		Use:   "up",
+		Short: "Apply all pending migrations",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runUp(cmd, cfg)
+		},
+	}
+
+	down := &cobra.Command{
+		Use:   "down",
+		Short: "Roll back the most recently applied migration",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDown(cmd, cfg)
+		},
+	}
+
+	downTo := &cobra.Command{
+		Use:   "down-to <version>",
+		Short: "Roll back migrations down to (but not including) the given version",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runDownTo(cmd, cfg, args[0])
+		},
+	}
+
+	reset := &cobra.Command{
+		Use:   "reset",
+		Short: "Roll back all applied migrations",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runReset(cmd, cfg)
+		},
+	}
+
+	status := &cobra.Command{
+		Use:   "status",
+		Short: "Show current version and Applied/Pending state of each migration",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runStatus(cmd, cfg)
+		},
+	}
+
+	pretend := &cobra.Command{
+		Use:   "pretend",
+		Short: "Print pending migration files and their Up SQL without executing them",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runPretend(cmd, cfg)
+		},
+	}
+
+	fresh := &cobra.Command{
+		Use:   "fresh",
+		Short: "Drop all tables and re-run all migrations (requires --force)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runFresh(cmd, cfg)
+		},
+	}
+	fresh.Flags().Bool("force", false, "Required to actually drop all tables; without it fresh refuses to run")
+
+	lint := &cobra.Command{
+		Use:   "lint",
+		Short: "Statically lint migration files (no database connection required)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runLint(cmd, cfg)
+		},
+	}
+	lint.Flags().Bool("strict", false, "Fail on warnings as well as errors")
+
+	root.AddCommand(up, down, downTo, reset, status, pretend, fresh, lint)
+	return root
 }
 
-var CmdMigrateUp = &cobra.Command{
-	Use:   "up",
-	Short: "Run unmigrated migrations",
-	RunE:  runUp,
-}
-
-var CmdMigrateRollback = &cobra.Command{
-	Use:     "down",
-	Aliases: []string{"rollback"},
-	Short:   "Reverse the last batch of migrations",
-	RunE:    runDown,
-}
-
-var CmdMigrateReset = &cobra.Command{
-	Use:   "reset",
-	Short: "Rollback all database migrations",
-	RunE:  runReset,
-}
-
-var CmdMigrateRefresh = &cobra.Command{
-	Use:   "refresh",
-	Short: "Reset and re-run all migrations",
-	RunE:  runRefresh,
-}
-
-var CmdMigrateFresh = &cobra.Command{
-	Use:   "fresh",
-	Short: "Drop all tables and re-run all migrations",
-	RunE:  runFresh,
-}
-
-var CmdMigrateStatus = &cobra.Command{
-	Use:   "status",
-	Short: "Show the status of each migration",
-	RunE:  runStatus,
-}
-
-var CmdMigratePending = &cobra.Command{
-	Use:   "pending",
-	Short: "Show pending migrations that would be executed by 'up' (dry-run)",
-	RunE:  runPending,
-}
-
-var CmdMigrateLint = &cobra.Command{
-	Use:   "lint",
-	Short: "Lint migration files, registry, and applied records for drift and rollback risk",
-	RunE:  runLint,
-}
-
-func init() {
-	CmdMigrateLint.Flags().Bool("strict", false, "Fail on warnings as well as errors")
-	CmdMigrateLint.Flags().Bool("skip-db", false, "Skip database-applied migration drift checks")
-
-	CmdMigrate.AddCommand(
-		CmdMigrateUp,
-		CmdMigrateRollback,
-		CmdMigrateReset,
-		CmdMigrateRefresh,
-		CmdMigrateFresh,
-		CmdMigrateStatus,
-		CmdMigratePending,
-		CmdMigrateLint,
-	)
-}
-
-func runUp(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
+func runUp(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
 	defer cancel()
 
-	m := newMigrator()
-
-	// 先检查是否需要迁移
-	upToDate, err := m.IsUpToDate(ctx)
+	provider, err := openProvider(cfg)
 	if err != nil {
-		return fmt.Errorf("check migration status: %w", err)
+		return err
 	}
-	if upToDate {
+
+	results, err := provider.Up(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate up: %w", err)
+	}
+	if len(results) == 0 {
 		cmd.Println("Database is up to date.")
 		return nil
 	}
 
-	cmd.Println("Running migrations...")
-	if err := m.Up(ctx); err != nil {
-		return fmt.Errorf("migrate up: %w", err)
-	}
-
-	cmd.Println("Migrations completed.")
+	printResults(cmd, results)
+	cmd.Printf("Migrations completed (%d applied).\n", len(results))
 	return nil
 }
 
-func runDown(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
+func runDown(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
 	defer cancel()
 
-	cmd.Println("Rolling back last batch...")
-	if err := newMigrator().Rollback(ctx); err != nil {
-		return fmt.Errorf("migrate rollback: %w", err)
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
 	}
 
+	result, err := provider.Down(ctx)
+	if err != nil {
+		if isNothingToRollback(err) {
+			cmd.Println("Nothing to roll back.")
+			return nil
+		}
+		return fmt.Errorf("migrate down: %w", err)
+	}
+
+	printResults(cmd, []*goose.MigrationResult{result})
 	cmd.Println("Rollback completed.")
 	return nil
 }
 
-func runReset(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
+func runDownTo(cmd *cobra.Command, cfg *config, rawVersion string) error {
+	version, err := strconv.ParseInt(rawVersion, 10, 64)
+	if err != nil || version < 0 {
+		return fmt.Errorf("%w: version must be a non-negative integer, got %q", migration.ErrInvalidArgument, rawVersion)
+	}
+
+	ctx, cancel := newContext(cfg)
 	defer cancel()
 
-	cmd.Println("Resetting all migrations...")
-	if err := newMigrator().Reset(ctx); err != nil {
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
+	}
+
+	results, err := provider.DownTo(ctx, version)
+	if err != nil {
+		return fmt.Errorf("migrate down-to %d: %w", version, err)
+	}
+	if len(results) == 0 {
+		cmd.Println("Nothing to roll back.")
+		return nil
+	}
+
+	printResults(cmd, results)
+	cmd.Printf("Rolled back %d migration(s).\n", len(results))
+	return nil
+}
+
+func runReset(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
+	defer cancel()
+
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
+	}
+
+	results, err := provider.DownTo(ctx, 0)
+	if err != nil {
 		return fmt.Errorf("migrate reset: %w", err)
 	}
-
-	cmd.Println("Reset completed.")
-	return nil
-}
-
-func runRefresh(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
-	defer cancel()
-
-	cmd.Println("Refreshing all migrations...")
-	if err := newMigrator().Refresh(ctx); err != nil {
-		return fmt.Errorf("migrate refresh: %w", err)
+	if len(results) == 0 {
+		cmd.Println("Nothing to roll back.")
+		return nil
 	}
 
-	cmd.Println("Refresh completed.")
+	printResults(cmd, results)
+	cmd.Printf("Reset completed (%d rolled back).\n", len(results))
 	return nil
 }
 
-func runFresh(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
+func runStatus(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
 	defer cancel()
 
-	cmd.Println("Dropping all tables and re-running migrations...")
-	if err := newMigrator().Fresh(ctx); err != nil {
-		return fmt.Errorf("migrate fresh: %w", err)
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
 	}
 
-	cmd.Println("Fresh migration completed.")
-	return nil
-}
-
-func runStatus(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
-	defer cancel()
-
-	statuses, err := newMigrator().Status(ctx)
+	statuses, err := provider.Status(ctx)
 	if err != nil {
 		return fmt.Errorf("migrate status: %w", err)
 	}
+
+	version, err := provider.GetDBVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("get database version: %w", err)
+	}
+	cmd.Printf("Current version: %d\n\n", version)
 
 	if len(statuses) == 0 {
 		cmd.Println("No migrations found.")
 		return nil
 	}
 
-	cmd.Println("Migration Status:")
-	cmd.Println("--------------------------------------------------")
+	cmd.Printf("%-60s %-10s %s\n", "Migration", "Status", "Applied At")
+	cmd.Println(strings.Repeat("-", 100))
 	for _, s := range statuses {
-		status := "Pending"
-		if s.Ran {
-			status = fmt.Sprintf("Ran (batch %d)", s.Batch)
+		appliedAt := "-"
+		if s.State == goose.StateApplied {
+			appliedAt = s.AppliedAt.Format(time.DateTime)
 		}
-		cmd.Printf("  %-50s %s\n", s.Name, status)
+		cmd.Printf("%-60s %-10s %s\n", filepath.Base(s.Source.Path), string(s.State), appliedAt)
 	}
 
+	orphans, err := orphanVersions(ctx, cfg, provider)
+	if err != nil {
+		return fmt.Errorf("check orphan versions: %w", err)
+	}
+	for _, v := range orphans {
+		cmd.Printf("\n[WARN] orphan version %d: applied in database but no source file exists in %s\n", v, cfg.migrationDir)
+	}
 	return nil
 }
 
-func runPending(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
-	defer cancel()
-
-	pending, err := newMigrator().Pending(ctx)
-	if err != nil {
-		return fmt.Errorf("migrate pending: %w", err)
+// orphanVersions 返回版本表中存在但源文件缺失的版本（goose Status 的盲区）.
+// version 0 是 goose 初始化版本表时插入的哨兵行，不参与比对.
+func orphanVersions(ctx context.Context, cfg *config, provider *goose.Provider) ([]int64, error) {
+	// 注意：本文件 import 的 make 包遮蔽了内建 make，这里用字面量初始化.
+	known := map[int64]struct{}{}
+	for _, source := range provider.ListSources() {
+		known[source.Version] = struct{}{}
 	}
 
-	if len(pending) == 0 {
+	var applied []int64
+	err := cfg.db.WithContext(ctx).
+		Table(goose.DefaultTablename).
+		Where("version_id > 0").
+		Order("version_id").
+		Pluck("version_id", &applied).Error
+	if err != nil {
+		return nil, err
+	}
+
+	var orphans []int64
+	for _, v := range applied {
+		if _, ok := known[v]; !ok {
+			orphans = append(orphans, v)
+		}
+	}
+	return orphans, nil
+}
+
+func runPretend(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
+	defer cancel()
+
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
+	}
+
+	statuses, err := provider.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate pretend: %w", err)
+	}
+
+	pending := 0
+	for _, s := range statuses {
+		if s.State != goose.StatePending {
+			continue
+		}
+		pending++
+
+		name := filepath.Base(s.Source.Path)
+		content, readErr := os.ReadFile(filepath.Join(cfg.migrationDir, name))
+		if readErr != nil {
+			return fmt.Errorf("read migration file %s: %w", name, readErr)
+		}
+
+		cmd.Printf("-- %s\n%s\n\n", name, upSection(string(content)))
+	}
+
+	if pending == 0 {
 		cmd.Println("No pending migrations. Database is up to date.")
 		return nil
 	}
-
-	cmd.Printf("Pending migrations (%d):\n", len(pending))
-	for i, name := range pending {
-		cmd.Printf("  %d. %s\n", i+1, name)
-	}
-	cmd.Println("\nRun 'migrate up' to execute these migrations.")
-
+	cmd.Printf("%d pending migration(s). Run 'migrate up' to execute them.\n", pending)
 	return nil
 }
 
-func runLint(cmd *cobra.Command, _ []string) error {
-	ctx, cancel := newContext()
+// upSection 截取迁移文件的 Up 段内容；文件无注解时原样返回（lint 负责报告）.
+func upSection(content string) string {
+	const upMarker, downMarker = "-- +goose Up", "-- +goose Down"
+	if idx := strings.Index(content, upMarker); idx >= 0 {
+		content = content[idx+len(upMarker):]
+	}
+	if idx := strings.Index(content, downMarker); idx >= 0 {
+		content = content[:idx]
+	}
+	return strings.TrimSpace(content)
+}
+
+func runFresh(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	force, err := cmd.Flags().GetBool("force")
+	if err != nil {
+		return err
+	}
+	dbname := migration.CurrentDatabase(cfg.db)
+	if !force {
+		return fmt.Errorf(
+			"%w: fresh would DROP ALL TABLES in database %q; re-run with --force to confirm",
+			migration.ErrInvalidArgument, dbname,
+		)
+	}
+
+	cfg.logger.Warn("dropping all tables", "database", dbname)
+	if err := migration.DeleteAllTables(cfg.db); err != nil {
+		return fmt.Errorf("delete all tables: %w", err)
+	}
+	cfg.logger.Info("all tables dropped", "database", dbname)
+
+	// 版本表已被删除，必须构建新 Provider（goose 的版本表创建受实例级 sync.Once 守卫）.
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
+	}
+
+	results, err := provider.Up(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate fresh: %w", err)
+	}
+
+	printResults(cmd, results)
+	cmd.Printf("Fresh migration completed (%d applied).\n", len(results))
+	return nil
+}
+
+func runLint(cmd *cobra.Command, cfg *config) error {
 	strict, err := cmd.Flags().GetBool("strict")
 	if err != nil {
 		return err
 	}
-	skipDB, err := cmd.Flags().GetBool("skip-db")
-	if err != nil {
-		return err
-	}
 
-	report, err := newMigrator().Lint(ctx, migration.LintOptions{
-		SkipDatabase: skipDB,
-	})
+	report, err := migration.Lint(cfg.migrationDir)
 	if err != nil {
 		return fmt.Errorf("migrate lint: %w", err)
 	}
@@ -432,10 +529,11 @@ func runLint(cmd *cobra.Command, _ []string) error {
 	}
 
 	for _, issue := range report.Issues {
-		cmd.Printf("[%s] %s: %s\n",
+		cmd.Printf("[%s] %s: %s (%s)\n",
 			strings.ToUpper(string(issue.Severity)),
 			issue.Name,
 			issue.Message,
+			issue.Code,
 		)
 	}
 
@@ -444,6 +542,17 @@ func runLint(cmd *cobra.Command, _ []string) error {
 	if report.HasErrors() || (strict && report.HasWarnings()) {
 		return fmt.Errorf("%w: %d error(s), %d warning(s)", migration.ErrLintFailed, report.ErrorCount(), report.WarningCount())
 	}
-
 	return nil
+}
+
+// printResults 输出迁移执行结果.
+func printResults(cmd *cobra.Command, results []*goose.MigrationResult) {
+	for _, r := range results {
+		cmd.Printf("%s %s (%s)\n", r.Direction, filepath.Base(r.Source.Path), r.Duration.Round(time.Millisecond))
+	}
+}
+
+// isNothingToRollback 判断错误是否表示没有可回滚的迁移.
+func isNothingToRollback(err error) bool {
+	return errors.Is(err, goose.ErrNoCurrentVersion) || errors.Is(err, goose.ErrNoNextVersion)
 }

@@ -7,15 +7,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var CmdMakeCMD = &cobra.Command{
-	Use:   "cmd",
-	Short: "Create a command, should be snake_case, example: make cmd backup_database",
-	RunE:  runMakeCMD,
-	Args:  cobra.ExactArgs(1),
+func newCMDCommand(base Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "cmd",
+		Short: "Create a command, should be snake_case, example: make cmd backup_database",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMakeCMD(cmd, args, base)
+		},
+	}
 }
 
-func runMakeCMD(cmd *cobra.Command, args []string) error {
-	cfg := resolveConfig(cmd)
+func runMakeCMD(cmd *cobra.Command, args []string, base Config) error {
+	cfg := resolveConfig(cmd, base)
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, "cmd", args[0], ""))
 	filePath := fmt.Sprintf("cmd/%s.go", model.PackageName)
 

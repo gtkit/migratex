@@ -13,6 +13,11 @@ type Logger interface {
 	Error(msg string, keysAndValues ...any)
 }
 
+// DefaultLogger 返回默认的 stdout 日志实现.
+func DefaultLogger() Logger {
+	return &defaultLogger{}
+}
+
 // defaultLogger 默认日志实现，输出到 stdout.
 type defaultLogger struct{}
 

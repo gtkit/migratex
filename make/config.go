@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/spf13/cobra"
 	"gorm.io/gorm"
@@ -23,11 +22,6 @@ type Config struct {
 	DDLModels     []any
 }
 
-var (
-	configMu      sync.RWMutex
-	currentConfig = defaultConfig()
-)
-
 func defaultConfig() Config {
 	return Config{
 		ProjectName:   "project_name",
@@ -36,34 +30,6 @@ func defaultConfig() Config {
 		MigrationDir:  "database/migrations",
 		DDLDir:        "database/ddl",
 	}
-}
-
-// SetConfig 设置 make 命令配置。
-func SetConfig(cfg Config) {
-	configMu.Lock()
-	defer configMu.Unlock()
-	currentConfig = normalizeConfig(cfg)
-}
-
-// SetProjectName 兼容旧调用方式。
-func SetProjectName(name string) {
-	cfg := CurrentConfig()
-	if name != "" {
-		cfg.ProjectName = name
-	}
-	SetConfig(cfg)
-}
-
-// CurrentConfig 返回当前配置副本。
-func CurrentConfig() Config {
-	configMu.RLock()
-	defer configMu.RUnlock()
-	return cloneConfig(currentConfig)
-}
-
-func cloneConfig(cfg Config) Config {
-	cfg.DDLModels = slices.Clone(cfg.DDLModels)
-	return cfg
 }
 
 func normalizeConfig(cfg Config) Config {
@@ -88,8 +54,9 @@ func cleanDir(dir, def string) string {
 	return filepath.Clean(dir)
 }
 
-func resolveConfig(cmd *cobra.Command) Config {
-	cfg := CurrentConfig()
+// resolveConfig 在实例基础配置上叠加命令行目录覆盖.
+func resolveConfig(cmd *cobra.Command, base Config) Config {
+	cfg := base
 
 	if dir := readStringFlag(cmd, "model-dir"); dir != "" {
 		cfg.ModelDir = filepath.Clean(dir)
@@ -162,12 +129,8 @@ func repositoryUtilFilePath(cfg Config, model Model) string {
 	return filepath.Join(repositoryDirPath(cfg, model), model.PackageName+"_util.go")
 }
 
-func migrationDocFilePath(cfg Config) string {
-	return filepath.Join(cfg.MigrationDir, "doc.go")
-}
-
 func migrationFilePath(cfg Config, fileName string) string {
-	return filepath.Join(cfg.MigrationDir, fileName+".go")
+	return filepath.Join(cfg.MigrationDir, fileName+".sql")
 }
 
 func ddlFilePath(cfg Config, tableName string) string {

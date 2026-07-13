@@ -17,7 +17,7 @@ const (
 
 // DetectDBType 从 GORM Dialector 自动检测数据库类型.
 func DetectDBType(db *gorm.DB) DBType {
-	name := db.Dialector.Name()
+	name := db.Name()
 	switch name {
 	case "mysql":
 		return DBTypeMySQL
@@ -53,37 +53,43 @@ func DeleteAllTables(db *gorm.DB) error {
 func deleteMySQLTables(db *gorm.DB) error {
 	dbname := CurrentDatabase(db)
 
-	var tables []string
-	err := db.Table("information_schema.tables").
-		Where("table_schema = ?", dbname).
-		Pluck("table_name", &tables).
-		Error
-	if err != nil {
-		return fmt.Errorf("list mysql tables: %w", err)
-	}
-
-	if len(tables) == 0 {
-		return nil
-	}
-
-	// 关闭外键检测
-	if err := db.Exec("SET foreign_key_checks = 0").Error; err != nil {
-		return fmt.Errorf("disable foreign key checks: %w", err)
-	}
-
-	for _, table := range tables {
-		if err := db.Migrator().DropTable(table); err != nil {
-			// 恢复外键检测后再返回错误
-			_ = db.Exec("SET foreign_key_checks = 1").Error
-			return fmt.Errorf("drop table %s: %w", table, err)
+	// foreign_key_checks 是连接级设置，必须与 DROP TABLE 在同一连接上执行.
+	// 注意不能用事务代替：MySQL 的 DDL 会隐式提交，事务提供不了原子性.
+	return db.Connection(func(tx *gorm.DB) (err error) {
+		var tables []string
+		listErr := tx.Table("information_schema.tables").
+			Where("table_schema = ?", dbname).
+			Pluck("table_name", &tables).
+			Error
+		if listErr != nil {
+			return fmt.Errorf("list mysql tables: %w", listErr)
 		}
-	}
 
-	if err := db.Exec("SET foreign_key_checks = 1").Error; err != nil {
-		return fmt.Errorf("enable foreign key checks: %w", err)
-	}
+		if len(tables) == 0 {
+			return nil
+		}
 
-	return nil
+		if fkErr := tx.Exec("SET foreign_key_checks = 0").Error; fkErr != nil {
+			return fmt.Errorf("disable foreign key checks: %w", fkErr)
+		}
+		// 连接会被归还连接池，无论删表成败都必须恢复外键检查.
+		defer func() {
+			if fkErr := tx.Exec("SET foreign_key_checks = 1").Error; fkErr != nil && err == nil {
+				err = fmt.Errorf("enable foreign key checks: %w", fkErr)
+			}
+		}()
+
+		// 不能用 tx.Migrator().DropTable：mysql 驱动的 DropTable 内部会再开一次
+		// db.Connection，嵌套在当前单连接回调里会返回 ErrInvalidDB；
+		// 直接在同一连接上执行原生 DROP（表名来自 information_schema，反引号包裹）.
+		for _, table := range tables {
+			if dropErr := tx.Exec("DROP TABLE IF EXISTS `" + table + "`").Error; dropErr != nil {
+				return fmt.Errorf("drop table %s: %w", table, dropErr)
+			}
+		}
+
+		return nil
+	})
 }
 
 func deletePostgresTables(db *gorm.DB) error {

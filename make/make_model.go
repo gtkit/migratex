@@ -4,15 +4,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var CmdMakeModel = &cobra.Command{
-	Use:   "model",
-	Short: "Create model file, example: make model user",
-	RunE:  runMakeModel,
-	Args:  cobra.ExactArgs(1),
+func newModelCommand(base Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "model",
+		Short: "Create model file, example: make model user",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMakeModel(cmd, args, base)
+		},
+	}
 }
 
-func runMakeModel(cmd *cobra.Command, args []string) error {
-	cfg := resolveConfig(cmd)
+func runMakeModel(cmd *cobra.Command, args []string, base Config) error {
+	cfg := resolveConfig(cmd, base)
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, "", args[0], ""))
 	return generateModelScaffold(cfg, model)
 }
