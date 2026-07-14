@@ -12,6 +12,7 @@ import (
 	"github.com/gtkit/migratex/console"
 	"github.com/gtkit/migratex/file"
 	"github.com/spf13/cobra"
+	"gorm.io/gorm"
 )
 
 func newMigrationCommand(base Config) *cobra.Command {
@@ -30,6 +31,7 @@ func newMigrationCommand(base Config) *cobra.Command {
 	cmd.Flags().String("default", "", `For add_* migrations: SQL default expression, injected verbatim (quote strings, e.g. --default "''")`)
 	cmd.Flags().String("comment", "", "For add_* migrations: column comment")
 	cmd.Flags().String("after", "", "For add_* migrations: place the new column AFTER this column")
+	cmd.Flags().Bool("from-model", false, "For create_*_table migrations: generate fixed SQL from a registered GORM model")
 
 	return cmd
 }
@@ -41,9 +43,25 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 		return err
 	}
 
+	fromModel, err := cmd.Flags().GetBool("from-model")
+	if err != nil {
+		return err
+	}
+	if fromModel && action != "create" {
+		return fmt.Errorf("--from-model is only valid for create_*_table migrations")
+	}
+
 	addOpts, err := parseAddColumnFlags(cmd, action)
 	if err != nil {
 		return err
+	}
+
+	modelMigrationSQL := ""
+	if fromModel {
+		modelMigrationSQL, err = generateModelCreateMigrationSQL(cfg, tableName)
+		if err != nil {
+			return err
+		}
 	}
 
 	// 全部纯校验先行（版本合法性与递增、SQL 组装、目标路径冲突），
@@ -71,10 +89,17 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, action, tableName, columnName))
 
 	// 写入阶段：脚手架全部 writeSkipIfExists（幂等），迁移写入失败后修复重跑可自愈.
-	if action == "create" {
+	if action == "create" && !fromModel {
 		if err := generateModelScaffold(cfg, model); err != nil {
 			return err
 		}
+	}
+	if fromModel {
+		if err := writeGeneratedFile(filePath, []byte(modelMigrationSQL), writeFailIfExists); err != nil {
+			return err
+		}
+		console.Success("Migration file created from the registered GORM model. After reviewing it, run `migrate up`.")
+		return nil
 	}
 	if err := createFileFromStub(filePath, migrationStubName(action, objectName), model, writeFailIfExists, extra); err != nil {
 		return err
@@ -82,6 +107,50 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 
 	console.Success("Migration file created. After reviewing it, run `migrate up`.")
 	return nil
+}
+
+func generateModelCreateMigrationSQL(cfg Config, tableName string) (string, error) {
+	if cfg.DB == nil {
+		return "", fmt.Errorf("--from-model requires a database connection; pass a valid *gorm.DB to migrate.NewCommands")
+	}
+	if len(cfg.DDLModels) == 0 {
+		return "", fmt.Errorf("--from-model requires registered DDL models; use migrate.WithDDLModels(...)")
+	}
+
+	targets, err := buildDDLTargets(cfg.DB, cfg.DDLModels)
+	if err != nil {
+		return "", err
+	}
+
+	matches := make([]ddlTarget, 0, 1)
+	for _, target := range targets {
+		if target.TableName == tableName {
+			matches = append(matches, target)
+		}
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("no registered GORM model matches table %q", tableName)
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("multiple registered GORM models match table %q", tableName)
+	}
+
+	upSQL, err := GenerateCreateTableDDL(cfg.DB, matches[0].Value)
+	if err != nil {
+		return "", fmt.Errorf("generate create table SQL for %s: %w", tableName, err)
+	}
+
+	quotedTable := (&gorm.Statement{DB: cfg.DB}).Quote(tableName)
+	return strings.Join([]string{
+		"-- +goose NO TRANSACTION",
+		"",
+		"-- +goose Up",
+		upSQL,
+		"",
+		"-- +goose Down",
+		"DROP TABLE " + quotedTable + ";",
+		"",
+	}, "\n"), nil
 }
 
 // migrationVersionPattern 匹配迁移文件名的纯数字版本前缀。

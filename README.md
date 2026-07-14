@@ -158,6 +158,9 @@ ALTER TABLE `users` DROP COLUMN `email`;
 # 建表（同时生成 model/repository 脚手架）
 myapp make migration create_users_table
 
+# 从已注册的 GORM model 生成固定 SQL 建表迁移（不生成脚手架）
+myapp make migration create_users_table --from-model
+
 # 加字段：--type 必填，拒绝生成半成品
 myapp make migration add_email_to_users_table --type 'VARCHAR(128)' --not-null --default "''" --comment '邮箱'
 
@@ -178,7 +181,21 @@ myapp make migration drop_users_table
 
 `make migration` 在写入任何文件前完成全部校验（版本合法性、参数、路径冲突），校验失败不落盘——`create_*` 不会留下 model/repository 孤儿脚手架；迁移目录中存在任何非法版本的 `.sql` 文件（非 `<14 位 UTC 时间戳>_<名称>.sql`）时拒绝生成，先重命名存量文件。
 
-`make model`、`make ddl`、`make ddl diff` 等代码/DDL 生成命令与迁移执行解耦，`make ddl` 只产出草稿 SQL 供人工审核后写入迁移文件，不做 AutoMigrate 推断。
+`create_*_table --from-model` 复用 `WithDDLModels` 中表名匹配的 GORM model，并以 GORM dry-run 生成完整的建表 SQL（包括索引等关联 DDL）；生成文件的 Down 为直接 `DROP TABLE`，不含 `IF EXISTS` / `IF NOT EXISTS` guard。迁移名中的 `<table>` 必须与 GORM 解析出的实际表名完全一致，例如默认 `User` model 的表名为 `users` 时应使用 `create_users_table`。该模式要求在创建命令时已注册模型：
+
+```go
+commands, err := migrate.NewCommands(
+	db,
+	migrate.WithDDLModels(&models.User{}),
+)
+if err != nil {
+	return err
+}
+```
+
+模型仅在**生成时**读取。生成后的 `.sql` 文件才是迁移事实来源：提交后不得根据当前 model 重写它；后续字段、索引或约束变更必须创建新的迁移。`--from-model` 仅支持建表，不负责从当前 model 自动推导已有表的差异。
+
+`make model`、`make ddl`、`make ddl diff` 等代码/DDL 生成命令与迁移执行解耦，`make ddl` 只产出草稿 SQL 供人工审核；`migrate up` 始终执行版本化 SQL，不做 AutoMigrate 推断。
 
 ### lint 规则
 

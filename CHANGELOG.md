@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `make migration create_<table>_table --from-model` 可从已注册的 GORM 模型生成固定的可执行 SQL 建表迁移，并生成对应的回滚语句
+
 ## [0.1.0] - 2026-07-14
 
 > 首个发布版本；其中“破坏性调整”相对未发布的开发版记录，无已发布下游受影响。

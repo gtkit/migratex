@@ -1,6 +1,7 @@
 package make
 
 import (
+	"errors"
 	"go/parser"
 	"go/token"
 	"io"
@@ -98,6 +99,135 @@ func TestMakeMigrationCreatePassesLint(t *testing.T) {
 	}
 	if len(report.Issues) != 0 {
 		t.Fatalf("generated create migration should pass lint, got %v", report.Issues)
+	}
+}
+
+func TestMakeMigrationCreateFromModel(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite database: %v", err)
+	}
+	cfg := Config{ProjectName: "example.com/testapp", DB: db, DDLModels: []any{&ddlUser{}}}
+
+	executeMakeCommand(t, cfg, "migration", "create_users_table", "--from-model")
+
+	migrationPath := globOneMigration(t, tmpDir, "database/migrations", "create_users_table")
+	content := readFile(t, migrationPath)
+	if !strings.Contains(content, "-- +goose NO TRANSACTION") {
+		t.Fatalf("model migration must carry NO TRANSACTION annotation, got:\n%s", content)
+	}
+	if !strings.Contains(strings.ToUpper(content), "CREATE TABLE") {
+		t.Fatalf("model migration must contain generated CREATE TABLE SQL, got:\n%s", content)
+	}
+	if !strings.Contains(strings.ToUpper(content), "CREATE UNIQUE INDEX") && !strings.Contains(strings.ToUpper(content), "UNIQUE") {
+		t.Fatalf("model migration must contain model indexes or constraints, got:\n%s", content)
+	}
+	quotedTable := (&gorm.Statement{DB: db}).Quote("users")
+	if !strings.Contains(content, "DROP TABLE "+quotedTable+";") {
+		t.Fatalf("model migration must contain direct DROP TABLE Down SQL, got:\n%s", content)
+	}
+	if strings.Contains(strings.ToUpper(content), "IF NOT EXISTS") || strings.Contains(strings.ToUpper(content), "IF EXISTS") {
+		t.Fatalf("model migration must not contain existence guards, got:\n%s", content)
+	}
+	if strings.Contains(content, "example.com/testapp") {
+		t.Fatalf("model migration must not reference business packages, got:\n%s", content)
+	}
+
+	report, err := migration.Lint(filepath.Join(tmpDir, "database/migrations"))
+	if err != nil {
+		t.Fatalf("lint model migration: %v", err)
+	}
+	if report.HasErrors() {
+		t.Fatalf("model migration must pass lint, got %+v", report.Issues)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(tmpDir, "internal/models"),
+		filepath.Join(tmpDir, "internal/repository"),
+	} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("model migration must not create scaffolding directory %s, got %v", dir, err)
+		}
+	}
+}
+
+func TestMakeMigrationFromModelRejectsInvalidInputWithoutFiles(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  func(*testing.T) Config
+		args []string
+	}{
+		{
+			name: "no registered models",
+			cfg: func(t *testing.T) Config {
+				t.Helper()
+				db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+				if err != nil {
+					t.Fatalf("open sqlite database: %v", err)
+				}
+				return Config{ProjectName: "example.com/testapp", DB: db}
+			},
+			args: []string{"migration", "create_users_table", "--from-model"},
+		},
+		{
+			name: "missing matching model",
+			cfg: func(t *testing.T) Config {
+				t.Helper()
+				db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+				if err != nil {
+					t.Fatalf("open sqlite database: %v", err)
+				}
+				return Config{ProjectName: "example.com/testapp", DB: db, DDLModels: []any{&ddlOrder{}}}
+			},
+			args: []string{"migration", "create_users_table", "--from-model"},
+		},
+		{
+			name: "ambiguous matching models",
+			cfg: func(t *testing.T) Config {
+				t.Helper()
+				db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+				if err != nil {
+					t.Fatalf("open sqlite database: %v", err)
+				}
+				return Config{ProjectName: "example.com/testapp", DB: db, DDLModels: []any{&ddlUser{}, &ddlUser{}}}
+			},
+			args: []string{"migration", "create_users_table", "--from-model"},
+		},
+		{
+			name: "non create migration",
+			cfg: func(t *testing.T) Config {
+				t.Helper()
+				db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+				if err != nil {
+					t.Fatalf("open sqlite database: %v", err)
+				}
+				return Config{ProjectName: "example.com/testapp", DB: db, DDLModels: []any{&ddlUser{}}}
+			},
+			args: []string{"migration", "add_email_to_users_table", "--from-model"},
+		},
+		{
+			name: "missing database",
+			cfg: func(t *testing.T) Config {
+				t.Helper()
+				return Config{ProjectName: "example.com/testapp", DDLModels: []any{&ddlUser{}}}
+			},
+			args: []string{"migration", "create_users_table", "--from-model"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			chdirForTest(t, tmpDir)
+
+			if err := executeMakeCommandWithError(tt.cfg(t), tt.args...); err == nil {
+				t.Fatal("expected command error")
+			}
+			assertNoFromModelOutput(t, tmpDir)
+		})
 	}
 }
 
@@ -439,6 +569,26 @@ func writeFileForTest(t *testing.T, dir, name, content string) {
 	}
 }
 
+func assertNoFromModelOutput(t *testing.T, root string) {
+	t.Helper()
+	for _, dir := range []string{
+		filepath.Join(root, "database/migrations"),
+		filepath.Join(root, "internal/models"),
+		filepath.Join(root, "internal/repository"),
+	} {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("failed model migration must not produce files in %s, found %v", dir, entries)
+		}
+	}
+}
+
 func executeMakeCommand(t *testing.T, cfg Config, args ...string) {
 	t.Helper()
 	if err := executeMakeCommandWithError(cfg, args...); err != nil {
@@ -506,4 +656,12 @@ type ddlUser struct {
 
 func (ddlUser) TableName() string {
 	return "users"
+}
+
+type ddlOrder struct {
+	ID int64 `gorm:"column:id;primaryKey"`
+}
+
+func (ddlOrder) TableName() string {
+	return "orders"
 }
