@@ -128,6 +128,8 @@ myapp make migration drop_index_email_from_users_table
 myapp make migration drop_users_table
 ```
 
+`make migration` 在写入任何文件前完成全部校验（版本合法性、参数、路径冲突），校验失败不落盘——`create_*` 不会留下 model/repository 孤儿脚手架；迁移目录中存在任何非法版本的 `.sql` 文件（非 `<14 位 UTC 时间戳>_<名称>.sql`）时拒绝生成，先重命名存量文件。
+
 `make model`、`make ddl`、`make ddl diff` 等代码/DDL 生成命令与迁移执行解耦，`make ddl` 只产出草稿 SQL 供人工审核后写入迁移文件，不做 AutoMigrate 推断。
 
 ### lint 规则

@@ -314,6 +314,50 @@ func TestNextMigrationVersionRejectsInvalidExistingVersion(t *testing.T) {
 	}
 }
 
+func TestNextMigrationVersionRejectsAnyInvalidExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
+
+	// 存在"较大且合法"的版本时，"较小但非法"的存量同样必须拦截——
+	// 校验覆盖全部 .sql 文件，而不只最大版本.
+	writeFileForTest(t, dir, "123_bad_table.sql", "x")
+	writeFileForTest(t, dir, "20270101000000_good_table.sql", "x")
+	if _, err := nextMigrationVersion(dir, now); err == nil {
+		t.Fatal("any invalid existing migration must refuse generation")
+	}
+
+	// 无版本前缀的 .sql 与 lint 的 invalid_filename 同样拦截.
+	dir2 := t.TempDir()
+	writeFileForTest(t, dir2, "notes.sql", "x")
+	if _, err := nextMigrationVersion(dir2, now); err == nil {
+		t.Fatal("a .sql file without version prefix must refuse generation")
+	}
+}
+
+func TestMakeMigrationCreateLeavesNoOrphanOnVersionError(t *testing.T) {
+	migrationDir := t.TempDir()
+	modelDir := t.TempDir()
+	repoDir := t.TempDir()
+	// 目录中存在非法版本文件 → 版本校验失败，create 不得写出任何脚手架.
+	writeFileForTest(t, migrationDir, "123_bad_table.sql", "x")
+
+	cfg := Config{ProjectName: "example.com/testapp",
+		MigrationDir: migrationDir, ModelDir: modelDir, RepositoryDir: repoDir}
+	if err := executeMakeCommandWithError(cfg, "migration", "create_orders_table"); err == nil {
+		t.Fatal("expected version validation error")
+	}
+
+	for _, dir := range []string{modelDir, repoDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read dir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("failed create must not leave scaffold files in %s, found %v", dir, entries)
+		}
+	}
+}
+
 func TestMakeDDLGeneratesSQLFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)

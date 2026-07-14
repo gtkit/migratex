@@ -1,14 +1,16 @@
 package make
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gtkit/migratex/console"
+	"github.com/gtkit/migratex/file"
 	"github.com/spf13/cobra"
 )
 
@@ -44,20 +46,12 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 		return err
 	}
 
-	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, action, tableName, columnName))
-
-	if action == "create" {
-		if err := generateModelScaffold(cfg, model); err != nil {
-			return err
-		}
-	}
-
+	// 全部纯校验先行（版本合法性与递增、SQL 组装、目标路径冲突），
+	// 通过之前不写任何文件，避免 create_* 校验失败留下孤儿脚手架.
 	version, err := nextMigrationVersion(cfg.MigrationDir, time.Now().UTC())
 	if err != nil {
 		return err
 	}
-	fileName := version + "_" + args[0]
-	filePath := migrationFilePath(cfg, fileName)
 
 	extra := map[string]string{}
 	if action == "add" {
@@ -66,6 +60,21 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 			return err
 		}
 		extra["{{AddColumnSQL}}"] = sql
+	}
+
+	fileName := version + "_" + args[0]
+	filePath := migrationFilePath(cfg, fileName)
+	if file.Exists(filePath) {
+		return fmt.Errorf("%s already exists", filePath)
+	}
+
+	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, action, tableName, columnName))
+
+	// 写入阶段：脚手架全部 writeSkipIfExists（幂等），迁移写入失败后修复重跑可自愈.
+	if action == "create" {
+		if err := generateModelScaffold(cfg, model); err != nil {
+			return err
+		}
 	}
 	if err := createFileFromStub(filePath, migrationStubName(action, objectName), model, writeFailIfExists, extra); err != nil {
 		return err
@@ -83,21 +92,14 @@ const versionTimestampLayout = "20060102150405"
 
 // nextMigrationVersion 生成严格大于目录现有最大版本、且恒为合法 14 位 UTC 时间戳的版本号。
 // goose 按文件名第一个下划线前的数字解析版本；同秒生成或时钟回拨时取现有最大版本的
-// 下一秒（数字 +1 在秒位 59 时会产出非法时间戳）；现有最大版本不是合法时间戳时无法
-// 安全递增，拒绝生成。
+// 下一秒（数字 +1 在秒位 59 时会产出非法时间戳）；目录中存在任何非法版本文件时无法
+// 保证单调纪律，拒绝生成。
 func nextMigrationVersion(dir string, now time.Time) (string, error) {
 	// 版本是秒精度：先截断纳秒，否则同秒冲突时 now.After(maxTime) 恒为真，不会进位.
 	now = now.Truncate(time.Second)
-	maxVersion := maxExistingVersion(dir)
-	if maxVersion == 0 {
-		return now.Format(versionTimestampLayout), nil
-	}
-	maxTime, err := time.Parse(versionTimestampLayout, strconv.FormatInt(maxVersion, 10))
+	maxTime, err := maxExistingVersionTime(dir)
 	if err != nil {
-		return "", fmt.Errorf(
-			"existing max migration version %d is not a valid %s UTC timestamp; rename it before generating new migrations",
-			maxVersion, versionTimestampLayout,
-		)
+		return "", err
 	}
 	if !now.After(maxTime) {
 		now = maxTime.Add(time.Second)
@@ -105,26 +107,41 @@ func nextMigrationVersion(dir string, now time.Time) (string, error) {
 	return now.Format(versionTimestampLayout), nil
 }
 
-// maxExistingVersion 返回目录中现有迁移文件的最大版本号；目录不存在或无迁移返回 0。
-func maxExistingVersion(dir string) int64 {
+// maxExistingVersionTime 扫描目录中全部 .sql 迁移文件，对每个文件执行与 lint 一致的
+// 版本合法性校验（<14 位合法 UTC 时间戳>_<名称>.sql）；任何存量文件非法即返回错误，
+// 生成器不在会被 lint 拦死的目录上继续堆文件。目录不存在或无迁移返回零值时间。
+func maxExistingVersionTime(dir string) (time.Time, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return time.Time{}, nil
+		}
+		return time.Time{}, fmt.Errorf("read migration dir %s: %w", dir, err)
 	}
-	var maxVersion int64
+	var maxTime time.Time
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
 			continue
 		}
 		match := migrationVersionPattern.FindStringSubmatch(entry.Name())
 		if match == nil {
-			continue
+			return time.Time{}, fmt.Errorf(
+				"existing migration %s does not match <version>_<name>.sql; rename it before generating new migrations",
+				entry.Name(),
+			)
 		}
-		if version, parseErr := strconv.ParseInt(match[1], 10, 64); parseErr == nil && version > maxVersion {
-			maxVersion = version
+		ts, parseErr := time.Parse(versionTimestampLayout, match[1])
+		if parseErr != nil {
+			return time.Time{}, fmt.Errorf(
+				"existing migration %s has an invalid version prefix (want a 14-digit %s UTC timestamp); rename it before generating new migrations",
+				entry.Name(), versionTimestampLayout,
+			)
+		}
+		if ts.After(maxTime) {
+			maxTime = ts
 		}
 	}
-	return maxVersion
+	return maxTime, nil
 }
 
 // addColumnOptions 描述 add_* 迁移的列定义参数。

@@ -17,7 +17,7 @@
 - `migrate down-to <version>` 支持回滚到指定版本；`migrate reset` 回滚全部
 - `migrate lint` 重写为纯静态检查（不连数据库，可进 CI）：版本重复/非法命名/非法版本、版本前缀非合法 14 位 UTC 时间戳（`nonstandard_version`，error——版本号强约束为生成器时间戳格式，不兼容任意正整数）、缺 Up/Down、空 Up（未完成迁移）、空 Down（goose 会把空 Down 当成功回滚并删版本记录，造成漂移）、`statement_block_not_supported`、DDL 缺 `NO TRANSACTION` 标注（warning）；`--strict` 下 warning 也失败
 - 写类命令（up/down/down-to/reset/fresh）在触碰数据库前强制执行静态 lint，存在 error 级问题（如 `empty_up`/`empty_down` 半成品）时拒绝执行，防止半成品迁移被 goose 静默记为成功
-- `make migration` 生成 goose 注解的单文件 SQL 迁移：版本号恒为合法 14 位 UTC 时间戳且严格递增（同秒冲突/时钟回拨取现有最大版本的下一秒；存量版本非法时拒绝生成）；`add_*` 必须提供 `--type`，拒绝生成不可执行产物；`update_*`/`drop_*` 生成待补全草稿，未补全前被 lint 与写类命令拦截；MySQL DDL 模板自带 `-- +goose NO TRANSACTION`
+- `make migration` 生成 goose 注解的单文件 SQL 迁移：版本号恒为合法 14 位 UTC 时间戳且严格递增（同秒冲突/时钟回拨取现有最大版本的下一秒）；生成前校验目录中**全部**存量文件的版本合法性，任何非法即拒绝生成；全部校验通过前不写任何文件（`create_*` 校验失败不再留下 model/repository 孤儿脚手架）；`add_*` 必须提供 `--type`，拒绝生成不可执行产物；`update_*`/`drop_*` 生成待补全草稿，未补全前被 lint 与写类命令拦截；MySQL DDL 模板自带 `-- +goose NO TRANSACTION`
 - 新增 `migration.Lint(dir)`、`migration.DefaultLogger()` 导出 API
 - goose 日志经 `WithLogger` 注入的 `migration.Logger` 统一输出（不引入 log/slog）
 - MySQL 集成测试套件（`MIGRATEX_MYSQL_DSN` 环境变量门控，覆盖 up/down/down-to/reset/status/pretend/fresh/乱序报错/孤儿检测/并发互斥/生成器端到端）

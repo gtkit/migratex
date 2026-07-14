@@ -1,18 +1,31 @@
-.PHONY: lint check tag gittag
+.PHONY: lint fmt check verify-release tag gittag
 
 LINT_TARGETS ?= ./...
 
-lint: ## Lint Go code
-	@ echo "▶️ golangci-lint run"
+lint: ## Lint Go code (check only, safe for CI)
 	golangci-lint run $(LINT_TARGETS)
+
+fmt: ## Format Go code (writes files)
 	gofumpt -l -w .
-	@ echo "✅ golangci-lint run"
 
 check: ## Check vulnerabilities
 	govulncheck ./...
 	gosec ./...
 
-tag: ## Create annotated tag from version.go (local only; push manually after review)
+verify-release: ## Run the full release gate (vet/lint/race/bench/coverage/CHANGELOG)
+	go vet ./...
+	golangci-lint run ./...
+	go test -race -count=1 -timeout=5m ./...
+	go test -bench=. -benchmem -count=3 ./...
+	go test -coverprofile=coverage.out ./...
+	@ver=$$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' version.go | head -n1); \
+	if [ -z "$$ver" ]; then echo "version.go 中未找到版本号"; exit 1; fi; \
+	if ! grep -q "^## \[$${ver#v}\]" CHANGELOG.md; then \
+		echo "CHANGELOG.md 缺少 [$${ver#v}] 版本条目（发版前先把 Unreleased 剪切到该区段）"; exit 1; \
+	fi; \
+	echo "verify-release 通过（$$ver）"
+
+tag: verify-release ## Create annotated tag from version.go (local only; push manually after review)
 	@if [ -n "$$(git status --porcelain)" ]; then \
 		echo "工作区存在未提交文件，禁止打 tag（先提交或清理）"; exit 1; \
 	fi; \
