@@ -10,8 +10,8 @@ import (
 )
 
 // openProvider 构建带迁移锁的 goose Provider.
-func openProvider(cfg *config) (*goose.Provider, error) {
-	return newGooseProvider(cfg, true)
+func openProvider(cfg *config) (migrationProvider, error) {
+	return cfg.providerOpener(cfg, true)
 }
 
 // newGooseProvider 构建 goose Provider；withLock=false 供 fresh 在已手工持锁时使用——
@@ -19,7 +19,7 @@ func openProvider(cfg *config) (*goose.Provider, error) {
 // 必须在每个命令执行内按需调用：goose 的版本表创建受 Provider 实例级
 // sync.Once 守卫，fresh 删表后复用旧实例会失效.
 // 注意不要调用 Provider.Close：它会关闭传入的 *sql.DB，而该连接池归调用方（gorm）所有.
-func newGooseProvider(cfg *config, withLock bool) (*goose.Provider, error) {
+func newGooseProvider(cfg *config, withLock bool) (migrationProvider, error) {
 	sqlDB, err := cfg.db.DB()
 	if err != nil {
 		return nil, fmt.Errorf("get *sql.DB from gorm: %w", err)

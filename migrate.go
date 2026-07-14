@@ -32,16 +32,29 @@ type Commands struct {
 
 // config 迁移配置（仅通过 Option 设置）.
 type config struct {
-	projectName   string
-	db            *gorm.DB
-	migrationDir  string
-	modelDir      string
-	repositoryDir string
-	ddlDir        string
-	timeout       time.Duration
-	logger        migration.Logger
-	ddlModels     []any
+	projectName    string
+	db             *gorm.DB
+	migrationDir   string
+	modelDir       string
+	repositoryDir  string
+	ddlDir         string
+	timeout        time.Duration
+	logger         migration.Logger
+	ddlModels      []any
+	providerOpener providerOpener
+	versionReader  versionReader
 }
+
+type migrationProvider interface {
+	Up(context.Context) ([]*goose.MigrationResult, error)
+	Down(context.Context) (*goose.MigrationResult, error)
+	DownTo(context.Context, int64) ([]*goose.MigrationResult, error)
+	ListSources() []*goose.Source
+}
+
+type providerOpener func(*config, bool) (migrationProvider, error)
+
+type versionReader func(context.Context, *config) (map[int64]time.Time, error)
 
 // Option 配置选项函数.
 // 非法输入（空字符串、非正时长）会被忽略并保留默认值.
@@ -122,13 +135,15 @@ func WithDDLModels(models ...any) Option {
 // defaultConfig 返回默认配置.
 func defaultConfig() *config {
 	return &config{
-		projectName:   "project_name",
-		migrationDir:  "database/migrations",
-		modelDir:      "internal/models",
-		repositoryDir: "internal/repository",
-		ddlDir:        "database/ddl",
-		timeout:       5 * time.Minute,
-		logger:        migration.DefaultLogger(),
+		projectName:    "project_name",
+		migrationDir:   "database/migrations",
+		modelDir:       "internal/models",
+		repositoryDir:  "internal/repository",
+		ddlDir:         "database/ddl",
+		timeout:        5 * time.Minute,
+		logger:         migration.DefaultLogger(),
+		providerOpener: newGooseProvider,
+		versionReader:  appliedVersions,
 	}
 }
 
@@ -405,7 +420,7 @@ func runStatus(cmd *cobra.Command, cfg *config) error {
 		return err
 	}
 
-	applied, err := appliedVersions(ctx, cfg)
+	applied, err := cfg.versionReader(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("migrate status: %w", err)
 	}
@@ -483,7 +498,7 @@ func appliedVersions(ctx context.Context, cfg *config) (map[int64]time.Time, err
 	return applied, nil
 }
 
-func runPretend(cmd *cobra.Command, cfg *config) error {
+func runPretend(cmd *cobra.Command, cfg *config) (retErr error) {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
@@ -493,10 +508,19 @@ func runPretend(cmd *cobra.Command, cfg *config) error {
 		return err
 	}
 
-	applied, err := appliedVersions(ctx, cfg)
+	applied, err := cfg.versionReader(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("migrate pretend: %w", err)
 	}
+	var root *os.Root
+	defer func() {
+		if root == nil {
+			return
+		}
+		if closeErr := root.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close migration dir %s: %w", cfg.migrationDir, closeErr)
+		}
+	}()
 
 	pending := 0
 	for _, source := range provider.ListSources() {
@@ -504,9 +528,15 @@ func runPretend(cmd *cobra.Command, cfg *config) error {
 			continue
 		}
 		pending++
+		if root == nil {
+			root, err = os.OpenRoot(cfg.migrationDir)
+			if err != nil {
+				return fmt.Errorf("open migration dir %s: %w", cfg.migrationDir, err)
+			}
+		}
 
 		name := filepath.Base(source.Path)
-		content, readErr := os.ReadFile(filepath.Join(cfg.migrationDir, name))
+		content, readErr := root.ReadFile(name)
 		if readErr != nil {
 			return fmt.Errorf("read migration file %s: %w", name, readErr)
 		}
@@ -597,7 +627,7 @@ func runFresh(cmd *cobra.Command, cfg *config) (retErr error) {
 
 	// 版本表已被删除，必须构建新 Provider（goose 的版本表创建受实例级 sync.Once 守卫）；
 	// 本命令已持有迁移锁，Provider 不再注入 SessionLocker，避免跨连接重复获取死锁.
-	provider, err := newGooseProvider(cfg, false)
+	provider, err := cfg.providerOpener(cfg, false)
 	if err != nil {
 		return err
 	}

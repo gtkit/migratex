@@ -1,6 +1,7 @@
 .PHONY: lint fmt check verify-release tag gittag
 
 LINT_TARGETS ?= ./...
+COVERAGE_MIN ?= 80
 
 lint: ## Lint Go code (check only, safe for CI)
 	golangci-lint run $(LINT_TARGETS)
@@ -18,6 +19,15 @@ verify-release: ## Run the full release gate (vet/lint/race/bench/coverage/CHANG
 	go test -race -count=1 -timeout=5m ./...
 	go test -bench=. -benchmem -count=3 ./...
 	go test -coverprofile=coverage.out ./...
+	@coverage=$$(go tool cover -func=coverage.out | awk '/^total:/{gsub(/%/, "", $$3); print $$3}'); \
+	if [ -z "$$coverage" ]; then echo "未能从 coverage.out 读取总覆盖率"; exit 1; fi; \
+	if ! awk -v minimum="$(COVERAGE_MIN)" 'BEGIN { exit !(minimum ~ /^[0-9]+([.][0-9]+)?$$/ && minimum >= 0 && minimum <= 100) }'; then \
+		echo "COVERAGE_MIN 必须是 0 到 100 之间的数字，当前值：$(COVERAGE_MIN)"; exit 1; \
+	fi; \
+	if ! awk -v coverage="$$coverage" -v minimum="$(COVERAGE_MIN)" 'BEGIN { exit !(coverage + 0 >= minimum + 0) }'; then \
+		echo "测试覆盖率不足：$${coverage}% < $(COVERAGE_MIN)%"; exit 1; \
+	fi; \
+	printf '测试覆盖率通过：%s%%（阈值 %s%%）\n' "$$coverage" "$(COVERAGE_MIN)"
 	@ver=$$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' version.go | head -n1); \
 	if [ -z "$$ver" ]; then echo "version.go 中未找到版本号"; exit 1; fi; \
 	if ! grep -q "^## \[$${ver#v}\]" CHANGELOG.md; then \
@@ -25,7 +35,7 @@ verify-release: ## Run the full release gate (vet/lint/race/bench/coverage/CHANG
 	fi; \
 	echo "verify-release 通过（$$ver）"
 
-tag: verify-release ## Create annotated tag from version.go (local only; push manually after review)
+tag: ## Create annotated tag from version.go (local only; push manually after review)
 	@if [ -n "$$(git status --porcelain)" ]; then \
 		echo "工作区存在未提交文件，禁止打 tag（先提交或清理）"; exit 1; \
 	fi; \
@@ -33,7 +43,9 @@ tag: verify-release ## Create annotated tag from version.go (local only; push ma
 	if [ -z "$$ver" ]; then echo "version.go 中未找到版本号"; exit 1; fi; \
 	if git rev-parse -q --verify "refs/tags/$$ver" >/dev/null; then \
 		echo "tag $$ver 已存在，请先在 version.go 中更新版本号"; exit 1; \
-	fi; \
+	fi
+	$(MAKE) verify-release
+	@ver=$$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' version.go | head -n1); \
 	git tag -a "$$ver" -m "版本 $$ver"; \
 	echo "已创建附注标签 $$ver（未推送；确认 CHANGELOG 与测试后手动执行: git push <remote> $$ver）"
 

@@ -22,42 +22,90 @@ migratex 不自研迁移执行引擎——读取、排序、执行 up/down、版
 - 不支持 `-- +goose StatementBegin/StatementEnd` 复杂语句块（存储过程/触发器），lint 直接报错
 - goose 版本表是"当前应用集合"，不是审计流水：回滚会删除版本行，不保留历史轨迹
 
-## 安装
+## 接入前提
+
+- Go `1.26`；迁移执行仅支持 MySQL。
+- 调用方自行维护 GORM 的连接池和凭据；迁移库不读取或写入 `.env` 文件。
+- MySQL DSN 必须包含 `parseTime=true`。迁移账户至少需要迁移目标库的建表、改表、建/删索引及读写 `goose_db_version` 的权限。
+- 在生产环境中，应用进程使用的连接池 `MaxOpenConns` 不得设为 `1`；`migrate fresh --force` 需要一条连接持有迁移锁，并使用另一条连接删表和重建。
+
+## 安装与目录
+
+发布版本请固定使用 tag，而非 `latest`：
 
 ```bash
-go get github.com/gtkit/migratex
+go get github.com/gtkit/migratex@<发布版本>
 ```
 
-## 快速开始
+推荐从应用模块根目录执行命令，目录约定如下：
+
+```text
+shop/
+├── cmd/shop/main.go
+├── database/migrations/
+├── internal/models/
+└── internal/repository/
+```
+
+`WithProjectName` 必须填写应用的 Go module path；它只影响 `make model`、`make migration create_*` 等生成代码的 import 路径。正式生产二进制通常只注册 `commands.Migrate`；代码生成命令可仅保留在开发工具二进制中。
+
+## 完整接入 Demo
+
+仓库提供了可编译示例：`examples/basic/main.go`。以下代码可直接作为应用入口，唯一需要替换的是 module path、二进制名和各目录：
 
 ```go
 package main
 
 import (
+	"log"
+	"os"
+	"time"
+
 	migrate "github.com/gtkit/migratex"
+	"github.com/spf13/cobra"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
 func main() {
-	// DSN 必须带 parseTime=true（goose 读取版本表时间戳需要）
-	db, err := gorm.Open(mysql.Open("user:pass@tcp(127.0.0.1:3306)/app?parseTime=true"), &gorm.Config{})
-	if err != nil {
-		panic(err)
+	dsn := os.Getenv("APP_MYSQL_DSN")
+	if dsn == "" {
+		log.Fatal("APP_MYSQL_DSN is required")
 	}
 
-	cmds, err := migrate.NewCommands(db,
-		migrate.WithProjectName("example.com/app"),
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+
+	commands, err := migrate.NewCommands(
+		db,
+		migrate.WithProjectName("example.com/shop"),
 		migrate.WithMigrationDir("database/migrations"),
+		migrate.WithTimeout(5*time.Minute),
 	)
 	if err != nil {
-		panic(err)
+		log.Fatalf("create migration commands: %v", err)
 	}
 
-	rootCmd.AddCommand(cmds.Migrate, cmds.Make) // 生产二进制可只挂 cmds.Migrate
-	_ = rootCmd.Execute()
+	root := &cobra.Command{Use: "shop", SilenceUsage: true}
+	root.AddCommand(commands.Migrate, commands.Make)
+	if err := root.Execute(); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
+
+在项目根目录设置**无真实密钥提交**的环境变量后执行：
+
+```bash
+export APP_MYSQL_DSN='app_user:<password>@tcp(127.0.0.1:3306)/shop?charset=utf8mb4&parseTime=true&loc=Local'
+
+go run ./cmd/shop migrate lint --strict
+go run ./cmd/shop migrate status
+```
+
+上例使用 `cmd/shop`；验证仓库自带示例时相应替换为 `go run ./examples/basic`。DSN 中的 `<password>` 是占位符，禁止写入代码、README 之外的真实配置或 Git 历史。
 
 ## 迁移文件格式
 
@@ -148,6 +196,48 @@ myapp make migration drop_users_table
 
 error 级问题除使 `migrate lint` 失败外，也会让所有写类命令在触碰数据库前拒绝执行。
 
+## 日常与生产操作流程
+
+### 开发一个迁移
+
+以下流程以新增字段为例；所有命令均在应用模块根目录执行：
+
+```bash
+# 1. 生成可直接执行的字段迁移
+shop make migration add_email_to_users_table \
+    --type 'VARCHAR(128)' --not-null --default "''" --comment '邮箱'
+
+# 2. 审核生成的 Up/Down SQL；对 update_*、drop_* 草稿必须手动补全两个方向
+editor database/migrations/<14位UTC时间戳>_add_email_to_users_table.sql
+
+# 3. 提交前只做静态检查，再查看将执行的文件和 SQL
+shop migrate lint --strict
+shop migrate pretend
+
+# 4. 在专用开发库执行，并核对状态
+shop migrate up
+shop migrate status
+```
+
+`pretend` 展示的是 pending 文件的 Up 段原文，不是数据库优化器确认过的执行计划；它用于人工审核，不能替代备份、SQL 审查或预发演练。已在任一环境执行的迁移文件必须永久保留且不可修改。
+
+### 部署到生产
+
+1. 合并迁移前在 CI 执行 `shop migrate lint --strict`，并确保新增版本号高于目标分支已有最大版本；
+2. 先对目标数据库做可恢复备份，并在预发库按同一版本文件执行 `shop migrate up`；
+3. 在发布流程中以**单独迁移 Job / 单个发布步骤**执行 `shop migrate up`，成功后才滚动业务实例；不要在每个应用实例启动钩子中无条件执行迁移；
+4. 迁移 Job 成功后执行 `shop migrate status`，确认没有 Pending 或 orphan version；
+5. 业务发布需要兼容扩容/缩容时采用 expand-contract：先加可空字段或索引、发布兼容代码、回填数据、最后在后续发布删除旧结构。
+
+MySQL `GET_LOCK` 会保护并发写类命令，但锁只解决“同一批迁移不能交错”，不替代发布编排、备份或结构兼容设计。`migrate fresh --force` 是本地/隔离测试库工具，**禁止用于生产库**。
+
+### 回滚与故障恢复
+
+- 已确认 Down SQL 可逆且业务兼容时，可执行 `shop migrate down` 或 `shop migrate down-to <version>`；生产事故优先评估前向修复，避免回滚导致数据丢失。
+- 若 MySQL DDL 的某条语句失败，先停止自动重试，执行 `shop migrate status` 并人工核对真实 schema；手工回滚或补齐已生效的部分后，再运行 `shop migrate up`。
+- 若 status 报告 orphan version，说明版本表记录与源文件不一致；禁止删除版本行或伪造 SQL 文件，必须先核对每个环境的 schema 和发布记录。
+- `reset` 会回滚全部迁移，仅适用于可丢弃数据的开发/测试库；生产恢复不使用该命令作为常规手段。
+
 ## 版本纪律（多人协作必读）
 
 goose 按版本号线性执行，**已应用版本之前的"迟到"迁移默认报错、绝不静默跳过**。团队纪律：
@@ -192,6 +282,14 @@ goose 没有 dirty 锁死状态：迁移失败即停，**失败的迁移不会�
 错误判定：所有失败路径返回包装 sentinel 的 error，可用 `errors.Is` 判定 `migration.ErrInvalidArgument`、`migration.ErrUnsupportedDatabase`、`migration.ErrLintFailed`。
 
 ## 测试
+
+本仓库的完整发布检查：
+
+```bash
+make verify-release
+```
+
+该命令运行 `vet`、`golangci-lint`、竞态测试、基准、覆盖率和 CHANGELOG 校验；总覆盖率默认必须达到 80%，CI 可通过 `COVERAGE_MIN=85 make verify-release` 提高阈值。`make tag` 会先拒绝脏工作区和已存在版本标签，再运行相同发布检查，成功后仅创建本地附注标签，不会推送远端。
 
 单元测试直接 `go test ./...`。迁移执行的集成测试需要真实 MySQL，通过环境变量显式开启：
 

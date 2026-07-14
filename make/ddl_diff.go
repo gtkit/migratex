@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -73,8 +74,20 @@ func runMakeDDLDiff(cmd *cobra.Command, args []string, base Config) error {
 	return fmt.Errorf("%w: %d file(s) differ", ErrDDLDiffFound, len(diffs))
 }
 
-func diffDDLTargets(cfg Config, targets []ddlTarget) ([]ddlDiff, error) {
-	diffs := make([]ddlDiff, 0, len(targets))
+func diffDDLTargets(cfg Config, targets []ddlTarget) (diffs []ddlDiff, retErr error) {
+	root, rootErr := os.OpenRoot(cfg.DDLDir)
+	if rootErr != nil && !errors.Is(rootErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("open ddl dir %s: %w", cfg.DDLDir, rootErr)
+	}
+	if rootErr == nil {
+		defer func() {
+			if closeErr := root.Close(); closeErr != nil && retErr == nil {
+				retErr = fmt.Errorf("close ddl dir %s: %w", cfg.DDLDir, closeErr)
+			}
+		}()
+	}
+
+	diffs = make([]ddlDiff, 0, len(targets))
 	for _, target := range targets {
 		expected, err := GenerateCreateTableDDL(cfg.DB, target.Value)
 		if err != nil {
@@ -82,7 +95,16 @@ func diffDDLTargets(cfg Config, targets []ddlTarget) ([]ddlDiff, error) {
 		}
 
 		filePath := ddlFilePath(cfg, target.TableName)
-		current, err := os.ReadFile(filePath)
+		if rootErr != nil {
+			diffs = append(diffs, ddlDiff{
+				Target:   target,
+				FilePath: filePath,
+				Missing:  true,
+				Diff:     renderDDLTextDiff("", expected),
+			})
+			continue
+		}
+		current, err := root.ReadFile(filepath.Base(filePath))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				diffs = append(diffs, ddlDiff{

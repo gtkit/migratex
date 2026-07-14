@@ -3,6 +3,7 @@ package migration
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,16 +78,25 @@ func (r LintReport) HasWarnings() bool {
 // 检查项：文件命名与版本号合法性、版本号重复、Up/Down 注解完整性、
 // 空 Up（未完成迁移）、不支持的 StatementBegin/End 块、DDL 缺事务标注。
 // 目录不存在视为没有迁移，返回空报告。
-func Lint(dir string) (LintReport, error) {
-	entries, err := os.ReadDir(dir)
+func Lint(dir string) (report LintReport, retErr error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return LintReport{}, nil
 		}
+		return LintReport{}, fmt.Errorf("open migration dir %s: %w", dir, err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close migration dir %s: %w", dir, closeErr)
+		}
+	}()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
 		return LintReport{}, fmt.Errorf("read migration dir %s: %w", dir, err)
 	}
 
-	report := LintReport{}
+	report = LintReport{}
 	versions := make(map[int64][]string)
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
@@ -126,7 +136,7 @@ func Lint(dir string) (LintReport, error) {
 			})
 		}
 
-		content, readErr := os.ReadFile(filepath.Join(dir, name))
+		content, readErr := root.ReadFile(name)
 		if readErr != nil {
 			return LintReport{}, fmt.Errorf("read migration file %s: %w", name, readErr)
 		}

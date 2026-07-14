@@ -2,13 +2,16 @@ package migrate
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gtkit/migratex/migration"
+	"github.com/pressly/goose/v3"
 	"github.com/spf13/cobra"
 	mysqldriver "gorm.io/driver/mysql"
 	"gorm.io/driver/sqlite"
@@ -59,6 +62,70 @@ func newFakeCommands(t *testing.T, opts ...Option) *Commands {
 		t.Fatalf("new commands: %v", err)
 	}
 	return cmds
+}
+
+const validMigrationSQL = "-- +goose NO TRANSACTION\n\n-- +goose Up\nCREATE TABLE users (id BIGINT);\n\n-- +goose Down\nDROP TABLE users;\n"
+
+type fakeProvider struct {
+	sources       []*goose.Source
+	upResults     []*goose.MigrationResult
+	upErr         error
+	downResult    *goose.MigrationResult
+	downErr       error
+	downToResults []*goose.MigrationResult
+	downToErr     error
+}
+
+func (p *fakeProvider) Up(context.Context) ([]*goose.MigrationResult, error) {
+	return p.upResults, p.upErr
+}
+
+func (p *fakeProvider) Down(context.Context) (*goose.MigrationResult, error) {
+	return p.downResult, p.downErr
+}
+
+func (p *fakeProvider) DownTo(context.Context, int64) ([]*goose.MigrationResult, error) {
+	return p.downToResults, p.downToErr
+}
+
+func (p *fakeProvider) ListSources() []*goose.Source {
+	return p.sources
+}
+
+func writeValidMigration(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(validMigrationSQL), 0o644); err != nil {
+		t.Fatalf("write migration: %v", err)
+	}
+	return path
+}
+
+func migrationResult(path, direction string) *goose.MigrationResult {
+	return &goose.MigrationResult{
+		Source:    &goose.Source{Path: path},
+		Direction: direction,
+		Duration:  5 * time.Millisecond,
+	}
+}
+
+func newTestConfig(t *testing.T, dir string, provider migrationProvider, applied map[int64]time.Time) *config {
+	t.Helper()
+	cfg := defaultConfig()
+	cfg.db = openFakeMySQLForTest(t)
+	cfg.migrationDir = dir
+	cfg.logger = &migration.NopLogger{}
+	cfg.providerOpener = func(*config, bool) (migrationProvider, error) {
+		return provider, nil
+	}
+	cfg.versionReader = func(context.Context, *config) (map[int64]time.Time, error) {
+		return applied, nil
+	}
+	return cfg
+}
+
+func executeConfigCommand(cfg *config, args ...string) (string, error) {
+	return executeCommand(newMigrateCommand(cfg), args...)
 }
 
 func TestNewCommandsRejectsNilDB(t *testing.T) {
@@ -255,5 +322,303 @@ func TestUpSectionExtractsSQL(t *testing.T) {
 func TestVersionMatchesPreReleaseState(t *testing.T) {
 	if Version != "v0.1.0" {
 		t.Fatalf("expected pre-release version v0.1.0, got %s", Version)
+	}
+}
+
+func TestOptionsApplyOnlyValidValues(t *testing.T) {
+	cfg := defaultConfig()
+	logger := &migration.NopLogger{}
+	models := []any{struct{ ID int64 }{}, struct{ Name string }{}}
+
+	WithProjectName("example.com/shop")(cfg)
+	WithMigrationDir("database/../migrations")(cfg)
+	WithModelDir("internal/../models")(cfg)
+	WithRepositoryDir("internal/../repository")(cfg)
+	WithDDLDir("database/../ddl")(cfg)
+	WithTimeout(time.Second)(cfg)
+	WithLogger(logger)(cfg)
+	WithDDLModels(models...)(cfg)
+
+	if cfg.projectName != "example.com/shop" || cfg.migrationDir != "migrations" || cfg.modelDir != "models" || cfg.repositoryDir != "repository" || cfg.ddlDir != "ddl" {
+		t.Fatalf("options did not apply paths and project: %+v", cfg)
+	}
+	if cfg.timeout != time.Second || cfg.logger != logger || len(cfg.ddlModels) != len(models) {
+		t.Fatalf("options did not apply timeout/logger/models: %+v", cfg)
+	}
+
+	before := *cfg
+	WithProjectName("")(cfg)
+	WithMigrationDir("")(cfg)
+	WithModelDir("")(cfg)
+	WithRepositoryDir("")(cfg)
+	WithDDLDir("")(cfg)
+	WithTimeout(0)(cfg)
+	WithLogger(nil)(cfg)
+	if cfg.projectName != before.projectName || cfg.migrationDir != before.migrationDir || cfg.modelDir != before.modelDir || cfg.repositoryDir != before.repositoryDir || cfg.ddlDir != before.ddlDir || cfg.timeout != before.timeout || cfg.logger != before.logger {
+		t.Fatalf("invalid options must preserve current values: %+v", cfg)
+	}
+}
+
+func TestRunUp(t *testing.T) {
+	dir := t.TempDir()
+	path := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+
+	tests := []struct {
+		name     string
+		provider *fakeProvider
+		want     string
+		wantErr  string
+	}{
+		{
+			name:     "applies migrations",
+			provider: &fakeProvider{upResults: []*goose.MigrationResult{migrationResult(path, "up")}},
+			want:     "Migrations completed (1 applied).",
+		},
+		{
+			name:     "up to date",
+			provider: &fakeProvider{},
+			want:     "Database is up to date.",
+		},
+		{
+			name:     "provider failure",
+			provider: &fakeProvider{upErr: errors.New("database unavailable")},
+			wantErr:  "migrate up: database unavailable",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := executeConfigCommand(newTestConfig(t, dir, tt.provider, nil), "up")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out, tt.want) {
+				t.Fatalf("unexpected up result: err=%v output=%q", err, out)
+			}
+		})
+	}
+}
+
+func TestRunDown(t *testing.T) {
+	dir := t.TempDir()
+	path := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+
+	tests := []struct {
+		name     string
+		provider *fakeProvider
+		want     string
+		wantErr  string
+	}{
+		{
+			name:     "rolls back migration",
+			provider: &fakeProvider{downResult: migrationResult(path, "down")},
+			want:     "Rollback completed.",
+		},
+		{
+			name:     "nothing to roll back",
+			provider: &fakeProvider{downErr: goose.ErrNoCurrentVersion},
+			want:     "Nothing to roll back.",
+		},
+		{
+			name:     "provider failure",
+			provider: &fakeProvider{downErr: errors.New("rollback failed")},
+			wantErr:  "migrate down: rollback failed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := executeConfigCommand(newTestConfig(t, dir, tt.provider, nil), "down")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out, tt.want) {
+				t.Fatalf("unexpected down result: err=%v output=%q", err, out)
+			}
+		})
+	}
+}
+
+func TestRunDownToAndReset(t *testing.T) {
+	dir := t.TempDir()
+	path := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+
+	t.Run("down to applies rollbacks", func(t *testing.T) {
+		provider := &fakeProvider{downToResults: []*goose.MigrationResult{migrationResult(path, "down")}}
+		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "20260714000000")
+		if err != nil || !strings.Contains(out, "Rolled back 1 migration(s).") {
+			t.Fatalf("unexpected down-to result: err=%v output=%q", err, out)
+		}
+	})
+
+	t.Run("down to has nothing to roll back", func(t *testing.T) {
+		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "down-to", "0")
+		if err != nil || !strings.Contains(out, "Nothing to roll back.") {
+			t.Fatalf("unexpected down-to empty result: err=%v output=%q", err, out)
+		}
+	})
+
+	t.Run("down to wraps provider failure", func(t *testing.T) {
+		provider := &fakeProvider{downToErr: errors.New("rollback failed")}
+		_, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "0")
+		if err == nil || !strings.Contains(err.Error(), "migrate down-to 0: rollback failed") {
+			t.Fatalf("unexpected down-to error: %v", err)
+		}
+	})
+
+	t.Run("reset applies rollbacks", func(t *testing.T) {
+		provider := &fakeProvider{downToResults: []*goose.MigrationResult{migrationResult(path, "down")}}
+		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "reset")
+		if err != nil || !strings.Contains(out, "Reset completed (1 rolled back).") {
+			t.Fatalf("unexpected reset result: err=%v output=%q", err, out)
+		}
+	})
+
+	t.Run("reset has nothing to roll back", func(t *testing.T) {
+		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "reset")
+		if err != nil || !strings.Contains(out, "Nothing to roll back.") {
+			t.Fatalf("unexpected reset empty result: err=%v output=%q", err, out)
+		}
+	})
+}
+
+func TestStatusAndPretendUseVersionReader(t *testing.T) {
+	dir := t.TempDir()
+	appliedPath := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	pendingPath := writeValidMigration(t, dir, "20260714000200_add_email_to_users_table.sql")
+	provider := &fakeProvider{sources: []*goose.Source{
+		{Path: appliedPath, Version: 20260714000100},
+		{Path: pendingPath, Version: 20260714000200},
+	}}
+	appliedAt := time.Date(2026, time.July, 14, 1, 2, 3, 0, time.UTC)
+	cfg := newTestConfig(t, dir, provider, map[int64]time.Time{
+		20260714000100: appliedAt,
+		20260713000100: appliedAt,
+	})
+
+	out, err := executeConfigCommand(cfg, "status")
+	if err != nil || !strings.Contains(out, "Current version: 20260714000100") || !strings.Contains(out, "applied") || !strings.Contains(out, "pending") || !strings.Contains(out, "orphan version 20260713000100") {
+		t.Fatalf("unexpected status result: err=%v output=%q", err, out)
+	}
+
+	out, err = executeConfigCommand(cfg, "pretend")
+	if err != nil || !strings.Contains(out, "20260714000200_add_email_to_users_table.sql") || !strings.Contains(out, "CREATE TABLE users") || !strings.Contains(out, "1 pending migration(s).") {
+		t.Fatalf("unexpected pretend result: err=%v output=%q", err, out)
+	}
+}
+
+func TestStatusAndPretendErrors(t *testing.T) {
+	dir := t.TempDir()
+	provider := &fakeProvider{sources: []*goose.Source{{Path: "missing.sql", Version: 20260714000100}}}
+	cfg := newTestConfig(t, dir, provider, nil)
+	cfg.versionReader = func(context.Context, *config) (map[int64]time.Time, error) {
+		return nil, errors.New("version table unavailable")
+	}
+
+	for _, args := range [][]string{{"status"}, {"pretend"}} {
+		if _, err := executeConfigCommand(cfg, args...); err == nil || !strings.Contains(err.Error(), "version table unavailable") {
+			t.Fatalf("%v: unexpected version read error: %v", args, err)
+		}
+	}
+
+	cfg.versionReader = func(context.Context, *config) (map[int64]time.Time, error) {
+		return nil, nil
+	}
+	if _, err := executeConfigCommand(cfg, "pretend"); err == nil || !strings.Contains(err.Error(), "read migration file missing.sql") {
+		t.Fatalf("unexpected pretend read error: %v", err)
+	}
+}
+
+func TestPretendReportsNoPendingMigrations(t *testing.T) {
+	dir := t.TempDir()
+	path := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	provider := &fakeProvider{sources: []*goose.Source{{Path: path, Version: 20260714000100}}}
+	out, err := executeConfigCommand(newTestConfig(t, dir, provider, map[int64]time.Time{20260714000100: time.Now()}), "pretend")
+	if err != nil || !strings.Contains(out, "No pending migrations. Database is up to date.") {
+		t.Fatalf("unexpected empty pretend result: err=%v output=%q", err, out)
+	}
+}
+
+func TestPretendAllowsMissingMigrationDirWithoutPendingSources(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "missing")
+	out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "pretend")
+	if err != nil || !strings.Contains(out, "No pending migrations. Database is up to date.") {
+		t.Fatalf("unexpected missing-dir pretend result: err=%v output=%q", err, out)
+	}
+}
+
+func TestRunFreshRejectsSingleConnectionPool(t *testing.T) {
+	dir := t.TempDir()
+	writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	cfg := newTestConfig(t, dir, &fakeProvider{}, nil)
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
+
+	_, err = executeConfigCommand(cfg, "fresh", "--force")
+	if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
+		t.Fatalf("expected single-connection refusal, got %v", err)
+	}
+}
+
+func TestProviderAndVersionReaderFailuresAreWrapped(t *testing.T) {
+	dir := t.TempDir()
+	writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	cfg := newTestConfig(t, dir, &fakeProvider{}, nil)
+	cfg.providerOpener = func(*config, bool) (migrationProvider, error) {
+		return nil, errors.New("provider unavailable")
+	}
+
+	for _, args := range [][]string{{"up"}, {"down"}, {"down-to", "0"}, {"reset"}, {"status"}, {"pretend"}} {
+		if _, err := executeConfigCommand(cfg, args...); err == nil || !strings.Contains(err.Error(), "provider unavailable") {
+			t.Fatalf("%v: expected provider error, got %v", args, err)
+		}
+	}
+}
+
+func TestAppliedVersionsWrapsDatabaseErrors(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.db = openFakeMySQLForTest(t)
+	_, err := appliedVersions(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "check version table existence") {
+		t.Fatalf("expected version table check error, got %v", err)
+	}
+}
+
+func TestPrintResultsAndNothingToRollback(t *testing.T) {
+	cmd := &cobra.Command{}
+	buf := &bytes.Buffer{}
+	cmd.SetOut(buf)
+	printResults(cmd, []*goose.MigrationResult{migrationResult("nested/20260714000100_create_users_table.sql", "up")})
+	if !strings.Contains(buf.String(), "up 20260714000100_create_users_table.sql") {
+		t.Fatalf("unexpected result output: %q", buf.String())
+	}
+	if !isNothingToRollback(goose.ErrNoCurrentVersion) || !isNothingToRollback(goose.ErrNoNextVersion) || isNothingToRollback(errors.New("other")) {
+		t.Fatal("unexpected rollback error classification")
+	}
+}
+
+func TestNewGooseProviderCollectsSourcesWithoutLock(t *testing.T) {
+	dir := t.TempDir()
+	writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	cfg := defaultConfig()
+	cfg.db = openFakeMySQLForTest(t)
+	cfg.migrationDir = dir
+	cfg.logger = &migration.NopLogger{}
+
+	provider, err := newGooseProvider(cfg, false)
+	if err != nil {
+		t.Fatalf("new provider: %v", err)
+	}
+	sources := provider.ListSources()
+	if len(sources) != 1 || sources[0].Version != 20260714000100 {
+		t.Fatalf("unexpected sources: %+v", sources)
 	}
 }

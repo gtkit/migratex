@@ -9,7 +9,7 @@ import (
 
 // Put 将数据存入文件.
 func Put(data []byte, to string) error {
-	return os.WriteFile(to, data, 0o644)
+	return os.WriteFile(to, data, 0o600)
 }
 
 // Exists 判断文件是否存在.
