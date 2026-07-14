@@ -1,12 +1,14 @@
 package migrate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gtkit/migratex/migration"
 	mysqldriver "gorm.io/driver/mysql"
@@ -29,11 +31,11 @@ func openMySQLForIntegration(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open mysql: %v", err)
 	}
-	if err := migration.DeleteAllTables(db); err != nil {
+	if err := migration.DeleteAllTables(context.Background(), db); err != nil {
 		t.Fatalf("clean database before test: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = migration.DeleteAllTables(db)
+		_ = migration.DeleteAllTables(context.Background(), db)
 	})
 	return db
 }
@@ -244,6 +246,52 @@ func TestIntegrationFreshDropsAndReapplies(t *testing.T) {
 	}
 }
 
+func TestIntegrationFailedMigrationNotRecordedAndRetryable(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	// 第二条语句必然失败（表不存在）：验证失败即停、版本不记录、修复后可重试.
+	badName := "20260713000200_add_email_to_users_table.sql"
+	writeIntegrationMigration(t, dir, badName,
+		"-- +goose NO TRANSACTION\n\n-- +goose Up\nALTER TABLE users ADD COLUMN email VARCHAR(128) NOT NULL DEFAULT '';\nALTER TABLE no_such_table ADD COLUMN x INT;\n\n-- +goose Down\nALTER TABLE users DROP COLUMN email;\n")
+	cmds := newIntegrationCommands(t, db, dir)
+
+	_, err := executeCommand(cmds.Migrate, "up")
+	if err == nil {
+		t.Fatal("up must fail when a statement errors")
+	}
+	if !strings.Contains(err.Error(), "20260713000200") {
+		t.Fatalf("error should identify the failing migration, got %v", err)
+	}
+
+	// 失败版本不得记入版本表；第一条语句已生效（MySQL DDL 非事务，README 有恢复流程）.
+	var recorded int64
+	if err := db.Table("goose_db_version").Where("version_id = ?", 20260713000200).Count(&recorded).Error; err != nil {
+		t.Fatalf("count version rows: %v", err)
+	}
+	if recorded != 0 {
+		t.Fatal("failed migration must not be recorded in the version table")
+	}
+	if !db.Migrator().HasColumn("users", "email") {
+		t.Fatal("expected the first statement to have taken effect (MySQL DDL is non-transactional)")
+	}
+
+	// 人工恢复：回滚已生效的部分语句后重跑，迁移应成功并记录.
+	if err := db.Exec("ALTER TABLE users DROP COLUMN email").Error; err != nil {
+		t.Fatalf("manual repair: %v", err)
+	}
+	writeIntegrationMigration(t, dir, badName, integrationAddEmail)
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("retry after repair should succeed, got %v", err)
+	}
+	if err := db.Table("goose_db_version").Where("version_id = ?", 20260713000200).Count(&recorded).Error; err != nil {
+		t.Fatalf("count version rows: %v", err)
+	}
+	if recorded != 1 {
+		t.Fatalf("repaired migration should be recorded exactly once, got %d", recorded)
+	}
+}
+
 func TestIntegrationConcurrentUpIsSerialized(t *testing.T) {
 	db := openMySQLForIntegration(t)
 	dsn := os.Getenv("MIGRATEX_MYSQL_DSN")
@@ -280,6 +328,162 @@ func TestIntegrationConcurrentUpIsSerialized(t *testing.T) {
 	}
 	if applied != 1 {
 		t.Fatalf("migration must be applied exactly once, got %d version rows", applied)
+	}
+}
+
+// holdMigrationLock 在独立连接上持有与写类命令相同的迁移锁，返回释放函数.
+func holdMigrationLock(t *testing.T, db *gorm.DB) func() {
+	t.Helper()
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	conn, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	locker := newMySQLSessionLocker(migration.CurrentDatabase(db), "goose_db_version", &migration.NopLogger{})
+	if err := locker.SessionLock(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		t.Fatalf("acquire migration lock: %v", err)
+	}
+	return func() {
+		_ = locker.SessionUnlock(context.Background(), conn)
+		_ = conn.Close()
+	}
+}
+
+func TestIntegrationStatusAndPretendAreReadOnly(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+
+	// 另一会话持锁期间执行读类命令：不获取锁则不会阻塞，短超时下也能成功.
+	release := holdMigrationLock(t, db)
+	defer release()
+
+	cmds, err := NewCommands(db,
+		WithMigrationDir(dir),
+		WithTimeout(5*time.Second),
+		WithLogger(&migration.NopLogger{}),
+	)
+	if err != nil {
+		t.Fatalf("new commands: %v", err)
+	}
+
+	out, err := executeCommand(cmds.Migrate, "status")
+	if err != nil {
+		t.Fatalf("status while another session holds the lock: %v", err)
+	}
+	if !strings.Contains(out, "Current version: 0") || !strings.Contains(out, "pending") {
+		t.Fatalf("fresh database status should report version 0 and pending migrations, got:\n%s", out)
+	}
+
+	if _, err := executeCommand(cmds.Migrate, "pretend"); err != nil {
+		t.Fatalf("pretend while another session holds the lock: %v", err)
+	}
+
+	// 只读命令不得创建版本表.
+	if db.Migrator().HasTable("goose_db_version") {
+		t.Fatal("status/pretend must not create the version table")
+	}
+}
+
+func TestIntegrationFreshWaitsForMigrationLock(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	cmds := newIntegrationCommands(t, db, dir)
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	// 另一会话持有迁移锁期间，fresh 必须等待锁而不是直接删表；短超时下获取失败.
+	release := holdMigrationLock(t, db)
+	defer release()
+
+	shortCmds, err := NewCommands(db,
+		WithMigrationDir(dir),
+		WithTimeout(3*time.Second),
+		WithLogger(&migration.NopLogger{}),
+	)
+	if err != nil {
+		t.Fatalf("new commands: %v", err)
+	}
+	if _, err := executeCommand(shortCmds.Migrate, "fresh", "--force"); err == nil {
+		t.Fatal("fresh must fail while another session holds the migration lock")
+	}
+	if !db.Migrator().HasTable("users") {
+		t.Fatal("fresh must not drop any table before acquiring the migration lock")
+	}
+}
+
+func TestIntegrationFreshRequiresTwoConnections(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dsn := os.Getenv("MIGRATEX_MYSQL_DSN")
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	if _, err := executeCommand(newIntegrationCommands(t, db, dir).Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	// 连接池上限 1：持锁连接之外无法再取连接删表/迁移，必须快速失败而非等到超时.
+	limited, err := gorm.Open(mysqldriver.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open mysql: %v", err)
+	}
+	limitedSQL, err := limited.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	limitedSQL.SetMaxOpenConns(1)
+
+	cmds := newIntegrationCommands(t, limited, dir)
+	start := time.Now()
+	_, err = executeCommand(cmds.Migrate, "fresh", "--force")
+	if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
+		t.Fatalf("expected fast ErrInvalidArgument about connection count, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("fresh must fail fast, took %s", elapsed)
+	}
+	if !db.Migrator().HasTable("users") {
+		t.Fatal("fresh must not drop any table when refusing to run")
+	}
+}
+
+func TestIntegrationFreshPreservesViews(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+	if err := db.Exec("CREATE VIEW v_users AS SELECT id FROM users").Error; err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Exec("DROP VIEW IF EXISTS v_users").Error
+	})
+
+	if _, err := executeCommand(cmds.Migrate, "fresh", "--force"); err != nil {
+		t.Fatalf("fresh with a view present: %v", err)
+	}
+
+	if !db.Migrator().HasTable("users") {
+		t.Fatal("fresh should re-apply migrations after dropping tables")
+	}
+	var views int64
+	err := db.Table("information_schema.tables").
+		Where("table_schema = ? AND table_name = 'v_users' AND table_type = 'VIEW'", migration.CurrentDatabase(db)).
+		Count(&views).Error
+	if err != nil {
+		t.Fatalf("count views: %v", err)
+	}
+	if views != 1 {
+		t.Fatal("fresh must not issue DROP TABLE against views")
 	}
 }
 

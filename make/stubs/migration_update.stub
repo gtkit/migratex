@@ -1,7 +1,7 @@
 -- +goose NO TRANSACTION
 
 -- 在 Up/Down 中填写成对的 ALTER TABLE 语句后再执行 migrate up；
--- Up 为空时 lint 会以 empty_up 报错，防止执行未完成的迁移。
+-- Up/Down 为空时 lint 会分别以 empty_up/empty_down 报错，未补全前所有写类命令拒绝执行。
 -- +goose Up
 
 -- +goose Down

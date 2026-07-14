@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"fmt"
 
 	"gorm.io/gorm"
@@ -35,30 +36,31 @@ func CurrentDatabase(db *gorm.DB) string {
 	return db.Migrator().CurrentDatabase()
 }
 
-// DeleteAllTables 删除所有用户表.
-func DeleteAllTables(db *gorm.DB) error {
+// DeleteAllTables 删除所有用户基表（不含 view），列表查询与 DROP 均受 ctx 控制.
+func DeleteAllTables(ctx context.Context, db *gorm.DB) error {
 	dbType := DetectDBType(db)
 	switch dbType {
 	case DBTypeMySQL:
-		return deleteMySQLTables(db)
+		return deleteMySQLTables(ctx, db)
 	case DBTypePostgres:
-		return deletePostgresTables(db)
+		return deletePostgresTables(ctx, db)
 	case DBTypeSQLite:
-		return deleteSQLiteTables(db)
+		return deleteSQLiteTables(ctx, db)
 	default:
 		return fmt.Errorf("unsupported database type: %s", dbType)
 	}
 }
 
-func deleteMySQLTables(db *gorm.DB) error {
+func deleteMySQLTables(ctx context.Context, db *gorm.DB) error {
 	dbname := CurrentDatabase(db)
 
 	// foreign_key_checks 是连接级设置，必须与 DROP TABLE 在同一连接上执行.
 	// 注意不能用事务代替：MySQL 的 DDL 会隐式提交，事务提供不了原子性.
-	return db.Connection(func(tx *gorm.DB) (err error) {
+	return db.WithContext(ctx).Connection(func(tx *gorm.DB) (err error) {
 		var tables []string
+		// 仅枚举基表：information_schema.tables 也包含 view，对 view 发 DROP TABLE 会失败.
 		listErr := tx.Table("information_schema.tables").
-			Where("table_schema = ?", dbname).
+			Where("table_schema = ? AND table_type = 'BASE TABLE'", dbname).
 			Pluck("table_name", &tables).
 			Error
 		if listErr != nil {
@@ -92,10 +94,11 @@ func deleteMySQLTables(db *gorm.DB) error {
 	})
 }
 
-func deletePostgresTables(db *gorm.DB) error {
+func deletePostgresTables(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
 	var tables []string
 	err := db.Raw(`
-		SELECT tablename FROM pg_tables 
+		SELECT tablename FROM pg_tables
 		WHERE schemaname = 'public'
 	`).Scan(&tables).Error
 	if err != nil {
@@ -116,7 +119,8 @@ func deletePostgresTables(db *gorm.DB) error {
 	return nil
 }
 
-func deleteSQLiteTables(db *gorm.DB) error {
+func deleteSQLiteTables(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
 	var tables []string
 	err := db.Raw("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence'").
 		Scan(&tables).Error

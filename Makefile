@@ -12,25 +12,17 @@ check: ## Check vulnerabilities
 	govulncheck ./...
 	gosec ./...
 
-tag: ## Bump patch version and push tag
-	@current=$$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' version.go | head -n1 | tr -d 'v'); \
-	if [ -z "$$current" ]; then echo "version not found in version.go"; exit 1; fi; \
-	maj=$$(echo $$current | cut -d. -f1); \
-	min=$$(echo $$current | cut -d. -f2); \
-	patch=$$(echo $$current | cut -d. -f3); \
-	newpatch=$$(expr $$patch + 1); \
-	new="v$$maj.$$min.$$newpatch"; \
-	printf "Bump: v%s -> %s\n" "$$current" "$$new"; \
-	sed -E -i.bak 's/(const Version = ")([^"]+)(")/\1'"$$new"'\3/' version.go; \
-	git add version.go; \
-	git commit -m "chore(release): v2 $$new"; \
-	printf "Release: %s\n" "$$new"; \
-	git push gtkit HEAD; \
-	git tag -a "v2/$${new}" -m "release v2/$$new"; \
-	printf "Tag: v2/%s\n" "$$new"; \
-	git push gtkit "v2/$${new}"; \
-	printf "Done\n"
-	rm -f version.go.bak
+tag: ## Create annotated tag from version.go (local only; push manually after review)
+	@if [ -n "$$(git status --porcelain)" ]; then \
+		echo "工作区存在未提交文件，禁止打 tag（先提交或清理）"; exit 1; \
+	fi; \
+	ver=$$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' version.go | head -n1); \
+	if [ -z "$$ver" ]; then echo "version.go 中未找到版本号"; exit 1; fi; \
+	if git rev-parse -q --verify "refs/tags/$$ver" >/dev/null; then \
+		echo "tag $$ver 已存在，请先在 version.go 中更新版本号"; exit 1; \
+	fi; \
+	git tag -a "$$ver" -m "版本 $$ver"; \
+	echo "已创建附注标签 $$ver（未推送；确认 CHANGELOG 与测试后手动执行: git push <remote> $$ver）"
 
 gittag: ## Show latest tag
 	git tag --sort=-version:refname | head -1

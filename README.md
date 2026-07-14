@@ -97,10 +97,12 @@ ALTER TABLE `users` DROP COLUMN `email`;
 | `migrate down` | 回滚最新一条已应用迁移 |
 | `migrate down-to <version>` | 回滚到指定版本（不含该版本） |
 | `migrate reset` | 回滚全部迁移 |
-| `migrate status` | 当前版本 + 每个迁移的 Applied/Pending 与执行时间 + 孤儿版本检测 |
-| `migrate pretend` | 打印 pending 迁移文件及其 Up SQL，不执行（不是数据库执行计划） |
-| `migrate fresh --force` | 删除当前库全部表后重新执行所有迁移；不带 `--force` 拒绝执行 |
+| `migrate status` | 当前版本 + 每个迁移的 Applied/Pending 与执行时间 + 孤儿版本检测；只读，不加锁、不创建版本表 |
+| `migrate pretend` | 打印 pending 迁移文件及其 Up SQL；只读，不执行任何语句（不是数据库执行计划） |
+| `migrate fresh --force` | 删除当前库全部基表（不动 view）后重新执行所有迁移，全程持有迁移锁；不带 `--force` 拒绝执行；需要连接池至少 2 条连接（一条持锁），`SetMaxOpenConns(1)` 时快速报错 |
 | `migrate lint [--strict]` | 静态检查迁移文件，不连数据库，可进 CI；`--strict` 下 warning 也失败 |
+
+写类命令（up/down/down-to/reset/fresh）在触碰数据库前会对迁移目录强制执行与 `migrate lint` 相同的静态检查，存在 error 级问题（如 `empty_up`/`empty_down` 半成品）时直接拒绝执行——goose 对空 Up/Down 迁移会静默"成功"并写/删版本记录，强制 lint 是防止版本状态漂移的执行前防线。
 
 ### make migration
 
@@ -116,10 +118,11 @@ myapp make migration add_pay_mch_id_to_orders_table \
     --type 'VARCHAR(64)' --not-null --default "''" \
     --comment '支付商户号' --after pay_channel
 
-# 修改表（生成空骨架，补全前 lint 会以 empty_up 拦截执行）
+# 修改表（生成空骨架，补全前 lint 会以 empty_up/empty_down 拦截执行）
 myapp make migration update_users_table
 
-# 删字段 / 删索引 / 删表
+# 删字段 / 删索引 / 删表（Down 无法自动推导，需按骨架注释补全反向 SQL，
+# 否则 empty_down 会拦截所有写类命令——空 Down 会被 goose 当成功回滚，造成漂移）
 myapp make migration drop_column_email_from_users_table
 myapp make migration drop_index_email_from_users_table
 myapp make migration drop_users_table
@@ -136,14 +139,18 @@ myapp make migration drop_users_table
 | `duplicate_version` | error | 多个文件版本号相同 |
 | `missing_up` / `missing_down` | error | 缺少 Up / Down 注解段 |
 | `empty_up` | error | Up 段没有 SQL（未完成的迁移） |
+| `empty_down` | error | Down 段没有 SQL（goose 会把空 Down 当成功回滚并删版本记录，造成漂移） |
 | `statement_block_not_supported` | error | 使用了 StatementBegin/End 复杂块 |
+| `nonstandard_version` | error | 版本前缀不是合法的 14 位 UTC 时间戳（migratex 版本号强约束为生成器时间戳格式，不兼容任意正整数版本） |
 | `missing_no_transaction` | warning | 含 DDL 但缺 `NO TRANSACTION` 标注 |
+
+error 级问题除使 `migrate lint` 失败外，也会让所有写类命令在触碰数据库前拒绝执行。
 
 ## 版本纪律（多人协作必读）
 
 goose 按版本号线性执行，**已应用版本之前的"迟到"迁移默认报错、绝不静默跳过**。团队纪律：
 
-1. 迁移只从主干最新代码生成（生成器保证版本号大于目录现有最大值）；
+1. 迁移只从主干最新代码生成（生成器保证版本号严格递增且恒为合法 14 位 UTC 时间戳，同秒冲突取下一秒；lint 对非时间戳版本报 error，手工命名的文件同样受此约束）；
 2. 包含迁移的分支合并前必须 rebase；版本落后时删掉旧文件重新生成；
 3. CI 里跑 `migrate lint`，并校验新增迁移版本号大于目标分支最大版本；
 4. 如果迟到迁移已合并但尚未在任何环境执行：**将文件重命名为新版本号**后重新执行——这是唯一推荐的修复路径，migratex 不提供 allow-missing 开关；
@@ -163,8 +170,8 @@ goose 没有 dirty 锁死状态：迁移失败即停，**失败的迁移不会�
 
 ## 并发与锁
 
-- 写类命令（up/down/down-to/reset/fresh）通过 MySQL `GET_LOCK` advisory lock 互斥，锁名由数据库名 + 版本表名稳定派生，等待时长跟随 `WithTimeout`；
-- 读类命令（status/pretend/lint）不获取锁，可与迁移并行执行（goose 语义）；
+- 写类命令（up/down/down-to/reset/fresh）通过 MySQL `GET_LOCK` advisory lock 互斥，锁名由数据库名 + 版本表名稳定派生，等待时长跟随 `WithTimeout`；`fresh` 从删表起全程持有该锁，删表窗口不会与其他迁移交错；
+- 读类命令（status/pretend/lint）真正只读：不获取锁、不创建版本表、无任何数据库写入（status/pretend 直查版本表而非 goose 的 `Provider.Status`——后者会加会话锁并建表），可与执行中的迁移并行；
 - 多实例部署同时启动执行迁移是安全的：后到者等锁，拿到锁后发现无 pending 即空跑。
 
 ## Options

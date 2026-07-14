@@ -239,7 +239,11 @@ func TestNextMigrationVersionUsesUTCTimestamp(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
 
-	if got := nextMigrationVersion(dir, now); got != "20260713153045" {
+	got, err := nextMigrationVersion(dir, now)
+	if err != nil {
+		t.Fatalf("next version: %v", err)
+	}
+	if got != "20260713153045" {
 		t.Fatalf("expected timestamp version, got %s", got)
 	}
 }
@@ -248,16 +252,65 @@ func TestNextMigrationVersionIsStrictlyMonotonic(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
 
-	// 同秒冲突：目录已有相同版本 → 取最大版本 +1.
+	// 同秒冲突：目录已有相同版本 → 取现有最大版本的下一秒.
 	writeFileForTest(t, dir, "20260713153045_create_users_table.sql", "x")
-	if got := nextMigrationVersion(dir, now); got != "20260713153046" {
-		t.Fatalf("same-second collision should bump to max+1, got %s", got)
+	got, err := nextMigrationVersion(dir, now)
+	if err != nil {
+		t.Fatalf("next version: %v", err)
+	}
+	if got != "20260713153046" {
+		t.Fatalf("same-second collision should bump to the next second, got %s", got)
 	}
 
 	// 目录最大版本领先于当前时间（时钟回拨）→ 仍然递增.
 	writeFileForTest(t, dir, "20270101000000_create_orders_table.sql", "x")
-	if got := nextMigrationVersion(dir, now); got != "20270101000001" {
+	got, err = nextMigrationVersion(dir, now)
+	if err != nil {
+		t.Fatalf("next version: %v", err)
+	}
+	if got != "20270101000001" {
 		t.Fatalf("clock rollback should still be monotonic, got %s", got)
+	}
+}
+
+func TestNextMigrationVersionSameSecondWithNanoseconds(t *testing.T) {
+	dir := t.TempDir()
+	// 真实时钟带纳秒：同秒冲突必须仍进位到下一秒（版本是秒精度）.
+	now := time.Date(2026, 7, 13, 15, 30, 45, 123456789, time.UTC)
+
+	writeFileForTest(t, dir, "20260713153045_create_users_table.sql", "x")
+	got, err := nextMigrationVersion(dir, now)
+	if err != nil {
+		t.Fatalf("next version: %v", err)
+	}
+	if got != "20260713153046" {
+		t.Fatalf("nanosecond-precision now must still bump to the next second, got %s", got)
+	}
+}
+
+func TestNextMigrationVersionRollsOverSecondBoundary(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 13, 15, 59, 59, 0, time.UTC)
+
+	// 秒位 59 的同秒冲突：数字 +1 会产出非法的 ...5960，必须进位到下一分钟.
+	writeFileForTest(t, dir, "20260713155959_create_users_table.sql", "x")
+	got, err := nextMigrationVersion(dir, now)
+	if err != nil {
+		t.Fatalf("next version: %v", err)
+	}
+	if got != "20260713160000" {
+		t.Fatalf("second boundary must roll over to a valid timestamp, got %s", got)
+	}
+}
+
+func TestNextMigrationVersionRejectsInvalidExistingVersion(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 13, 15, 30, 45, 0, time.UTC)
+
+	// 存量版本不是合法时间戳（手工乱写的大数）→ 无法安全递增，拒绝生成.
+	writeFileForTest(t, dir, "99999999999999999_bad_table.sql", "x")
+	if _, err := nextMigrationVersion(dir, now); err == nil {
+		t.Fatal("invalid existing version must refuse generation")
 	}
 }
 

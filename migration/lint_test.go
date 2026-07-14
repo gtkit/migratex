@@ -232,7 +232,7 @@ UPDATE users SET status = '' WHERE status = 'active';
 
 func TestLintReportCountsAndOrdering(t *testing.T) {
 	dir := t.TempDir()
-	// error：空 Up；warning：DDL 缺 NO TRANSACTION.
+	// error：空 Up + 空 Down；warning：DDL 缺 NO TRANSACTION.
 	writeMigrationForTest(t, dir, "20260713000100_update_users_table.sql", "-- +goose Up\n\n-- +goose Down\n")
 	writeMigrationForTest(t, dir, "20260713000200_add_email_to_users_table.sql", `-- +goose Up
 ALTER TABLE users ADD COLUMN email VARCHAR(128);
@@ -244,11 +244,61 @@ ALTER TABLE users DROP COLUMN email;
 	if err != nil {
 		t.Fatalf("lint: %v", err)
 	}
-	if report.ErrorCount() != 1 || report.WarningCount() != 1 {
-		t.Fatalf("expected 1 error + 1 warning, got %d/%d: %v", report.ErrorCount(), report.WarningCount(), report.Issues)
+	if report.ErrorCount() != 2 || report.WarningCount() != 1 {
+		t.Fatalf("expected 2 errors + 1 warning, got %d/%d: %v", report.ErrorCount(), report.WarningCount(), report.Issues)
 	}
 	if report.Issues[0].Severity != LintSeverityError {
 		t.Fatalf("errors must sort before warnings, got %v", report.Issues)
+	}
+}
+
+func TestLintEmptyDownIsError(t *testing.T) {
+	dir := t.TempDir()
+	// Down 注解存在但只有注释指引——drop 骨架未补全的形态.
+	writeMigrationForTest(t, dir, "20260713000100_drop_users_table.sql", `-- +goose NO TRANSACTION
+
+-- +goose Up
+DROP TABLE users;
+
+-- +goose Down
+-- 在此填写完整的 CREATE TABLE 语句以支持回滚。
+`)
+
+	report, err := Lint(dir)
+	if err != nil {
+		t.Fatalf("lint: %v", err)
+	}
+	assertHasCode(t, report, "empty_down")
+	if slices.Contains(issueCodes(report), "missing_down") {
+		t.Fatal("empty down must not be reported as missing_down")
+	}
+	if !report.HasErrors() {
+		t.Fatal("empty down must be an error")
+	}
+}
+
+func TestLintNonstandardVersionIsError(t *testing.T) {
+	dir := t.TempDir()
+	// 非 14 位、以及 14 位但非法日期时间的版本前缀都必须报 error.
+	writeMigrationForTest(t, dir, "123_init_table.sql", validMySQLDDL)
+	writeMigrationForTest(t, dir, "20269999999999_bad_table.sql", validMySQLDDL)
+
+	report, err := Lint(dir)
+	if err != nil {
+		t.Fatalf("lint: %v", err)
+	}
+	count := 0
+	for _, issue := range report.Issues {
+		if issue.Code != "nonstandard_version" {
+			continue
+		}
+		count++
+		if issue.Severity != LintSeverityError {
+			t.Fatalf("nonstandard_version must be an error, got %s", issue.Severity)
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected nonstandard_version for both files, got %d: %v", count, report.Issues)
 	}
 }
 

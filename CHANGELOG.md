@@ -11,11 +11,13 @@
 - 新增 `migrate.NewCommands(db, opts...)` 实例化命令 API，一次调用返回 `migrate` 与 `make` 两棵独立命令树，多实例互不影响
 - 迁移执行引擎接入 `pressly/goose/v3` Provider：读取、排序、执行 up/down、版本管理（`goose_db_version` 表）全部由 goose 完成
 - 新增 MySQL `GET_LOCK` 会话锁（实现 goose `lock.SessionLocker`）：写类迁移命令跨进程互斥，锁名由数据库名与版本表名稳定派生，等待时长跟随 `WithTimeout`
-- `migrate status` 输出当前版本、每个迁移的 Applied/Pending 与执行时间，并检测**孤儿版本**（版本表有记录但源文件缺失——goose 自身 Status 的盲区）
-- `migrate pretend` 打印 pending 迁移文件及其 Up SQL，不执行任何语句
+- `migrate status` 输出当前版本、每个迁移的 Applied/Pending 与执行时间，并检测**孤儿版本**（版本表有记录但源文件缺失——goose 自身 Status 的盲区）；真正只读——不获取迁移锁、不创建版本表，可与执行中的迁移并行
+- `migrate pretend` 打印 pending 迁移文件及其 Up SQL，不执行任何语句；与 status 同样只读（二者直查版本表，不经会加锁建表的 goose `Provider.Status`）
+- `migrate fresh --force` 从删表起全程持有迁移锁，删表窗口不与其他迁移交错；仅删除基表，不对 view 发 `DROP TABLE`；需要连接池至少 2 条连接（一条持锁），`SetMaxOpenConns(1)` 时快速返回明确错误而非等待超时
 - `migrate down-to <version>` 支持回滚到指定版本；`migrate reset` 回滚全部
-- `migrate lint` 重写为纯静态检查（不连数据库，可进 CI）：版本重复/非法命名/非法版本、缺 Up/Down、空 Up（未完成迁移）、`statement_block_not_supported`、DDL 缺 `NO TRANSACTION` 标注（warning）；`--strict` 下 warning 也失败
-- `make migration` 生成 goose 注解的单文件 SQL 迁移：14 位 UTC 时间戳版本号且严格递增（同秒冲突自动取最大版本 +1）；`add_*` 必须提供 `--type`，拒绝生成半成品；MySQL DDL 模板自带 `-- +goose NO TRANSACTION`
+- `migrate lint` 重写为纯静态检查（不连数据库，可进 CI）：版本重复/非法命名/非法版本、版本前缀非合法 14 位 UTC 时间戳（`nonstandard_version`，error——版本号强约束为生成器时间戳格式，不兼容任意正整数）、缺 Up/Down、空 Up（未完成迁移）、空 Down（goose 会把空 Down 当成功回滚并删版本记录，造成漂移）、`statement_block_not_supported`、DDL 缺 `NO TRANSACTION` 标注（warning）；`--strict` 下 warning 也失败
+- 写类命令（up/down/down-to/reset/fresh）在触碰数据库前强制执行静态 lint，存在 error 级问题（如 `empty_up`/`empty_down` 半成品）时拒绝执行，防止半成品迁移被 goose 静默记为成功
+- `make migration` 生成 goose 注解的单文件 SQL 迁移：版本号恒为合法 14 位 UTC 时间戳且严格递增（同秒冲突/时钟回拨取现有最大版本的下一秒；存量版本非法时拒绝生成）；`add_*` 必须提供 `--type`，拒绝生成不可执行产物；`update_*`/`drop_*` 生成待补全草稿，未补全前被 lint 与写类命令拦截；MySQL DDL 模板自带 `-- +goose NO TRANSACTION`
 - 新增 `migration.Lint(dir)`、`migration.DefaultLogger()` 导出 API
 - goose 日志经 `WithLogger` 注入的 `migration.Logger` 统一输出（不引入 log/slog）
 - MySQL 集成测试套件（`MIGRATEX_MYSQL_DSN` 环境变量门控，覆盖 up/down/down-to/reset/status/pretend/fresh/乱序报错/孤儿检测/并发互斥/生成器端到端）
@@ -26,6 +28,7 @@
 - **⚠ 破坏性调整**：迁移执行引擎仅支持 MySQL，其他方言 `NewCommands` 返回 `ErrUnsupportedDatabase`（PostgreSQL/SQLite 后续按需恢复）
 - **⚠ 破坏性调整**：migrate 命令面收敛为 `up / down / down-to / reset / status / pretend / fresh --force / lint`；删除 `pending`（并入 status）与 `refresh`（等价 reset + up）；`down` 语义从"回滚最后一个 batch"改为"回滚最新一条已应用迁移"（goose 无 batch 概念）
 - **⚠ 破坏性调整**：版本表从自研 `migrations` 表（batch + checksum）改为 goose 默认 `goose_db_version`；不提供旧表数据迁移（无已发布用户）
+- **⚠ 破坏性调整**：`migration.DeleteAllTables` 签名改为 `DeleteAllTables(ctx context.Context, db *gorm.DB)`，删表全程受 ctx/超时控制
 - 乱序迁移防线：已应用版本之前的"迟到"迁移执行时报错而非静默跳过（goose 默认行为，不暴露 allow-missing 开关）；修复路径为重命名版本号后重新执行
 - 迁移失败不再有锁死状态：失败迁移不记入版本表，修复后重跑即重试；MySQL 部分 DDL 已生效的恢复流程见 README
 
@@ -38,4 +41,8 @@
 
 ### Fixed
 
+- 修复删除类迁移可"假回滚"的问题：drop/update 骨架的空 Down 会被 goose 静默当作成功回滚并删除版本记录，造成"版本已回滚、schema 未恢复"的漂移；现由 `empty_down` 检查与写类命令执行前强制 lint 拦截
+- 修复 `fresh` 在获取迁移锁之前删表、删表窗口可与其他实例迁移交错的问题
+- 修复 MySQL 删表会把 view 一并枚举并对其发出 `DROP TABLE` 的问题（枚举限定 `table_type = 'BASE TABLE'`）
+- 修复 `NewCommands` 传入 nil Option 时 panic 的问题：nil Option 被忽略
 - 修复 MySQL `fresh` 删表时嵌套 `db.Connection` 导致的 `ErrInvalidDB`：gorm mysql 驱动的 `Migrator().DropTable` 内部会再开一次连接回调，改为在同一连接上执行原生 `DROP TABLE`，保证与 `foreign_key_checks` 开关同连接

@@ -9,10 +9,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // migrationFilePattern 是迁移文件命名规则：<纯数字版本>_<名称>.sql.
 var migrationFilePattern = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
+
+// versionTimestampLayout 是版本号的统一格式：14 位 UTC 时间戳.
+// migratex 定位 Laravel 风格工程化封装，版本号从生成器产出、格式强约束，
+// 不兼容 goose 原生的任意正整数版本.
+const versionTimestampLayout = "20060102150405"
 
 // LintSeverity 表示 lint 问题级别。
 type LintSeverity string
@@ -111,6 +117,15 @@ func Lint(dir string) (LintReport, error) {
 		}
 		versions[version] = append(versions[version], name)
 
+		if _, timeErr := time.Parse(versionTimestampLayout, match[1]); timeErr != nil {
+			report.Issues = append(report.Issues, LintIssue{
+				Severity: LintSeverityError,
+				Code:     "nonstandard_version",
+				Name:     name,
+				Message:  "version prefix must be a valid 14-digit UTC timestamp (20060102150405 format); rename the file to the generator convention",
+			})
+		}
+
 		content, readErr := os.ReadFile(filepath.Join(dir, name))
 		if readErr != nil {
 			return LintReport{}, fmt.Errorf("read migration file %s: %w", name, readErr)
@@ -166,12 +181,20 @@ func lintFileContent(name, content string) []LintIssue {
 		})
 	}
 
-	if !parsed.hasDown {
+	switch {
+	case !parsed.hasDown:
 		issues = append(issues, LintIssue{
 			Severity: LintSeverityError,
 			Code:     "missing_down",
 			Name:     name,
 			Message:  "missing '-- +goose Down' annotation; every migration must declare its rollback section",
+		})
+	case len(parsed.downLines) == 0:
+		issues = append(issues, LintIssue{
+			Severity: LintSeverityError,
+			Code:     "empty_down",
+			Name:     name,
+			Message:  "Down section has no SQL statements; goose treats an empty Down as a successful rollback and deletes the version record, causing schema drift",
 		})
 	}
 

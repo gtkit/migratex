@@ -52,7 +52,11 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 		}
 	}
 
-	fileName := nextMigrationVersion(cfg.MigrationDir, time.Now().UTC()) + "_" + args[0]
+	version, err := nextMigrationVersion(cfg.MigrationDir, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	fileName := version + "_" + args[0]
 	filePath := migrationFilePath(cfg, fileName)
 
 	extra := map[string]string{}
@@ -74,14 +78,31 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 // migrationVersionPattern 匹配迁移文件名的纯数字版本前缀。
 var migrationVersionPattern = regexp.MustCompile(`^(\d+)_.+\.sql$`)
 
-// nextMigrationVersion 生成严格大于目录现有最大版本的纯数字版本号（UTC 时间戳格式）。
-// goose 按文件名第一个下划线前的数字解析版本，同秒生成或时钟回拨时取现有最大版本 +1。
-func nextMigrationVersion(dir string, now time.Time) string {
-	candidate, _ := strconv.ParseInt(now.Format("20060102150405"), 10, 64)
-	if maxVersion := maxExistingVersion(dir); candidate <= maxVersion {
-		candidate = maxVersion + 1
+// versionTimestampLayout 是版本号的统一格式：14 位 UTC 时间戳（与 lint 的强校验一致）。
+const versionTimestampLayout = "20060102150405"
+
+// nextMigrationVersion 生成严格大于目录现有最大版本、且恒为合法 14 位 UTC 时间戳的版本号。
+// goose 按文件名第一个下划线前的数字解析版本；同秒生成或时钟回拨时取现有最大版本的
+// 下一秒（数字 +1 在秒位 59 时会产出非法时间戳）；现有最大版本不是合法时间戳时无法
+// 安全递增，拒绝生成。
+func nextMigrationVersion(dir string, now time.Time) (string, error) {
+	// 版本是秒精度：先截断纳秒，否则同秒冲突时 now.After(maxTime) 恒为真，不会进位.
+	now = now.Truncate(time.Second)
+	maxVersion := maxExistingVersion(dir)
+	if maxVersion == 0 {
+		return now.Format(versionTimestampLayout), nil
 	}
-	return strconv.FormatInt(candidate, 10)
+	maxTime, err := time.Parse(versionTimestampLayout, strconv.FormatInt(maxVersion, 10))
+	if err != nil {
+		return "", fmt.Errorf(
+			"existing max migration version %d is not a valid %s UTC timestamp; rename it before generating new migrations",
+			maxVersion, versionTimestampLayout,
+		)
+	}
+	if !now.After(maxTime) {
+		now = maxTime.Add(time.Second)
+	}
+	return now.Format(versionTimestampLayout), nil
 }
 
 // maxExistingVersion 返回目录中现有迁移文件的最大版本号；目录不存在或无迁移返回 0。

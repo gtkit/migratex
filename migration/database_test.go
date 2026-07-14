@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestDeleteAllTablesMySQL(t *testing.T) {
 		t.Fatalf("create children: %v", err)
 	}
 
-	if err := DeleteAllTables(db); err != nil {
+	if err := DeleteAllTables(context.Background(), db); err != nil {
 		t.Fatalf("delete all tables: %v", err)
 	}
 	for _, table := range []string{"parents", "children"} {
@@ -68,7 +69,7 @@ func TestDeleteAllTablesSQLite(t *testing.T) {
 		t.Fatalf("create table: %v", err)
 	}
 
-	if err := DeleteAllTables(db); err != nil {
+	if err := DeleteAllTables(context.Background(), db); err != nil {
 		t.Fatalf("delete all tables: %v", err)
 	}
 

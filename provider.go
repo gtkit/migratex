@@ -9,21 +9,30 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-// openProvider 构建 goose Provider.
+// openProvider 构建带迁移锁的 goose Provider.
+func openProvider(cfg *config) (*goose.Provider, error) {
+	return newGooseProvider(cfg, true)
+}
+
+// newGooseProvider 构建 goose Provider；withLock=false 供 fresh 在已手工持锁时使用——
+// MySQL GET_LOCK 跨连接不可重入，锁内再经 SessionLocker 获取同名锁会自我死锁.
 // 必须在每个命令执行内按需调用：goose 的版本表创建受 Provider 实例级
 // sync.Once 守卫，fresh 删表后复用旧实例会失效.
 // 注意不要调用 Provider.Close：它会关闭传入的 *sql.DB，而该连接池归调用方（gorm）所有.
-func openProvider(cfg *config) (*goose.Provider, error) {
+func newGooseProvider(cfg *config, withLock bool) (*goose.Provider, error) {
 	sqlDB, err := cfg.db.DB()
 	if err != nil {
 		return nil, fmt.Errorf("get *sql.DB from gorm: %w", err)
 	}
 
-	locker := newMySQLSessionLocker(migration.CurrentDatabase(cfg.db), goose.DefaultTablename, cfg.logger)
-	p, err := goose.NewProvider(goose.DialectMySQL, sqlDB, os.DirFS(cfg.migrationDir),
-		goose.WithSessionLocker(locker),
+	opts := []goose.ProviderOption{
 		goose.WithLogger(&gooseLoggerAdapter{logger: cfg.logger}),
-	)
+	}
+	if withLock {
+		locker := newMySQLSessionLocker(migration.CurrentDatabase(cfg.db), goose.DefaultTablename, cfg.logger)
+		opts = append(opts, goose.WithSessionLocker(locker))
+	}
+	p, err := goose.NewProvider(goose.DialectMySQL, sqlDB, os.DirFS(cfg.migrationDir), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("collect migrations in %s: %w", cfg.migrationDir, err)
 	}

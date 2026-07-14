@@ -160,6 +160,45 @@ func TestDownToRejectsInvalidVersion(t *testing.T) {
 	}
 }
 
+func TestNewCommandsSkipsNilOption(t *testing.T) {
+	dir := t.TempDir()
+	cmds, err := NewCommands(openFakeMySQLForTest(t), nil, WithLogger(&migration.NopLogger{}), WithMigrationDir(dir))
+	if err != nil {
+		t.Fatalf("nil option must be skipped, got error: %v", err)
+	}
+
+	// nil 之后的 Option 仍生效：空目录 lint 通过.
+	if _, err := executeCommand(cmds.Migrate, "lint"); err != nil {
+		t.Fatalf("options after nil should still apply, lint got: %v", err)
+	}
+}
+
+func TestWriteCommandsRefuseLintErrors(t *testing.T) {
+	dir := t.TempDir()
+	// drop 骨架形态：Up 完整、Down 仅注释占位——goose 会把空 Down 当成功回滚.
+	unfinishedDrop := "-- +goose NO TRANSACTION\n\n-- +goose Up\nDROP TABLE users;\n\n-- +goose Down\n-- 在此填写完整的 CREATE TABLE 语句以支持回滚。\n"
+	if err := os.WriteFile(filepath.Join(dir, "20260713000100_drop_users_table.sql"), []byte(unfinishedDrop), 0o644); err != nil {
+		t.Fatalf("write migration: %v", err)
+	}
+
+	cmds := newFakeCommands(t, WithMigrationDir(dir))
+	for _, args := range [][]string{
+		{"up"},
+		{"down"},
+		{"down-to", "0"},
+		{"reset"},
+		{"fresh", "--force"},
+	} {
+		out, err := executeCommand(cmds.Migrate, args...)
+		if !errors.Is(err, migration.ErrLintFailed) {
+			t.Fatalf("%v: expected ErrLintFailed before touching the database, got %v (output: %s)", args, err, out)
+		}
+		if !strings.Contains(err.Error(), "empty_down") {
+			t.Fatalf("%v: refusal should mention empty_down, got %v", args, err)
+		}
+	}
+}
+
 func TestLintCommandFailsOnErrors(t *testing.T) {
 	dir := t.TempDir()
 	unfinished := "-- +goose NO TRANSACTION\n\n-- +goose Up\n\n-- +goose Down\n"

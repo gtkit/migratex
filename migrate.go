@@ -2,10 +2,13 @@ package migrate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -130,12 +133,14 @@ func defaultConfig() *config {
 }
 
 // NewCommands 构建迁移与代码生成命令树.
-// db 为 nil 时返回 migration.ErrInvalidArgument；
+// db 为 nil 时返回 migration.ErrInvalidArgument；opts 中的 nil Option 被忽略；
 // 迁移执行引擎当前仅支持 MySQL，其他方言返回 migration.ErrUnsupportedDatabase.
 // 每次调用返回独立的命令树，同一进程内多次调用互不影响.
 //
-// 并发安全：读类命令（status/pretend/lint）不获取迁移锁，可与迁移并行执行；
-// 写类命令（up/down/down-to/reset/fresh）之间由 MySQL advisory lock 互斥.
+// 并发安全：读类命令（status/pretend/lint）只读——不获取迁移锁、不创建版本表、
+// 无任何数据库写入，可与迁移并行执行；写类命令（up/down/down-to/reset/fresh）
+// 之间由 MySQL advisory lock 互斥（fresh 从删表起全程持锁），且执行前会对迁移目录
+// 强制静态 lint，存在 error 级问题（如 empty_up/empty_down 半成品）时拒绝触碰数据库.
 func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: database connection is required", migration.ErrInvalidArgument)
@@ -147,6 +152,9 @@ func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 	cfg := defaultConfig()
 	cfg.db = db
 	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
 		opt(cfg)
 	}
 
@@ -254,10 +262,35 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 	return root
 }
 
+// lintBeforeWrite 在写类命令触碰数据库前强制执行静态 lint.
+// goose 对空 Up/Down 迁移按成功处理并照常写/删版本记录，
+// 执行前的静态检查是唯一能拦截半成品迁移、避免版本状态漂移的防线.
+func lintBeforeWrite(cfg *config) error {
+	report, err := migration.Lint(cfg.migrationDir)
+	if err != nil {
+		return fmt.Errorf("pre-run lint: %w", err)
+	}
+	if !report.HasErrors() {
+		return nil
+	}
+	var b strings.Builder
+	for _, issue := range report.Issues {
+		if issue.Severity != migration.LintSeverityError {
+			continue
+		}
+		fmt.Fprintf(&b, "\n  [%s] %s: %s", issue.Code, issue.Name, issue.Message)
+	}
+	return fmt.Errorf("%w: refusing to touch the database with %d lint error(s):%s",
+		migration.ErrLintFailed, report.ErrorCount(), b.String())
+}
+
 func runUp(cmd *cobra.Command, cfg *config) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
@@ -281,6 +314,9 @@ func runDown(cmd *cobra.Command, cfg *config) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
@@ -309,6 +345,9 @@ func runDownTo(cmd *cobra.Command, cfg *config, rawVersion string) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
@@ -332,6 +371,9 @@ func runReset(cmd *cobra.Command, cfg *config) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
@@ -355,97 +397,115 @@ func runStatus(cmd *cobra.Command, cfg *config) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	// Provider 仅用于 ListSources（纯文件收集）；构造与调用均不触碰数据库.
+	// 不能走 provider.Status/GetDBVersion：goose v3 的这两个方法会获取
+	// SessionLock 并确保创建版本表，读类命令必须保持真正只读.
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
 	}
 
-	statuses, err := provider.Status(ctx)
+	applied, err := appliedVersions(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("migrate status: %w", err)
 	}
 
-	version, err := provider.GetDBVersion(ctx)
-	if err != nil {
-		return fmt.Errorf("get database version: %w", err)
+	var version int64
+	for v := range applied {
+		version = max(version, v)
 	}
 	cmd.Printf("Current version: %d\n\n", version)
 
-	if len(statuses) == 0 {
+	sources := provider.ListSources()
+	if len(sources) == 0 {
 		cmd.Println("No migrations found.")
 		return nil
 	}
 
 	cmd.Printf("%-60s %-10s %s\n", "Migration", "Status", "Applied At")
 	cmd.Println(strings.Repeat("-", 100))
-	for _, s := range statuses {
-		appliedAt := "-"
-		if s.State == goose.StateApplied {
-			appliedAt = s.AppliedAt.Format(time.DateTime)
+	// 注意：本文件 import 的 make 包遮蔽了内建 make，这里用字面量初始化.
+	known := map[int64]struct{}{}
+	for _, source := range sources {
+		known[source.Version] = struct{}{}
+		state, appliedAt := goose.StatePending, "-"
+		if t, ok := applied[source.Version]; ok {
+			state = goose.StateApplied
+			appliedAt = t.Format(time.DateTime)
 		}
-		cmd.Printf("%-60s %-10s %s\n", filepath.Base(s.Source.Path), string(s.State), appliedAt)
+		cmd.Printf("%-60s %-10s %s\n", filepath.Base(source.Path), string(state), appliedAt)
 	}
 
-	orphans, err := orphanVersions(ctx, cfg, provider)
-	if err != nil {
-		return fmt.Errorf("check orphan versions: %w", err)
-	}
-	for _, v := range orphans {
-		cmd.Printf("\n[WARN] orphan version %d: applied in database but no source file exists in %s\n", v, cfg.migrationDir)
+	// 孤儿版本：版本表中存在但源文件缺失（goose Status 仅遍历源文件的盲区）.
+	for _, v := range slices.Sorted(maps.Keys(applied)) {
+		if _, ok := known[v]; !ok {
+			cmd.Printf("\n[WARN] orphan version %d: applied in database but no source file exists in %s\n", v, cfg.migrationDir)
+		}
 	}
 	return nil
 }
 
-// orphanVersions 返回版本表中存在但源文件缺失的版本（goose Status 的盲区）.
+// appliedVersions 只读地返回版本表中已应用的版本及其应用时间.
+// 版本表不存在时返回 nil（调用方视为全部 pending、当前版本 0）——
+// 读类命令不创建版本表、不获取迁移锁、不产生任何写入.
 // version 0 是 goose 初始化版本表时插入的哨兵行，不参与比对.
-func orphanVersions(ctx context.Context, cfg *config, provider *goose.Provider) ([]int64, error) {
-	// 注意：本文件 import 的 make 包遮蔽了内建 make，这里用字面量初始化.
-	known := map[int64]struct{}{}
-	for _, source := range provider.ListSources() {
-		known[source.Version] = struct{}{}
+func appliedVersions(ctx context.Context, cfg *config) (map[int64]time.Time, error) {
+	var count int64
+	err := cfg.db.WithContext(ctx).
+		Table("information_schema.tables").
+		Where("table_schema = ? AND table_name = ?", migration.CurrentDatabase(cfg.db), goose.DefaultTablename).
+		Count(&count).Error
+	if err != nil {
+		return nil, fmt.Errorf("check version table existence: %w", err)
+	}
+	if count == 0 {
+		return nil, nil
 	}
 
-	var applied []int64
-	err := cfg.db.WithContext(ctx).
+	var rows []struct {
+		VersionID int64
+		Tstamp    sql.NullTime
+	}
+	err = cfg.db.WithContext(ctx).
 		Table(goose.DefaultTablename).
 		Where("version_id > 0").
 		Order("version_id").
-		Pluck("version_id", &applied).Error
+		Find(&rows).Error
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read version table: %w", err)
 	}
 
-	var orphans []int64
-	for _, v := range applied {
-		if _, ok := known[v]; !ok {
-			orphans = append(orphans, v)
-		}
+	// 注意：本文件 import 的 make 包遮蔽了内建 make，这里用字面量初始化.
+	applied := map[int64]time.Time{}
+	for _, row := range rows {
+		applied[row.VersionID] = row.Tstamp.Time
 	}
-	return orphans, nil
+	return applied, nil
 }
 
 func runPretend(cmd *cobra.Command, cfg *config) error {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
+	// 与 runStatus 相同：只读路径，不走会加锁建表的 provider.Status.
 	provider, err := openProvider(cfg)
 	if err != nil {
 		return err
 	}
 
-	statuses, err := provider.Status(ctx)
+	applied, err := appliedVersions(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("migrate pretend: %w", err)
 	}
 
 	pending := 0
-	for _, s := range statuses {
-		if s.State != goose.StatePending {
+	for _, source := range provider.ListSources() {
+		if _, ok := applied[source.Version]; ok {
 			continue
 		}
 		pending++
 
-		name := filepath.Base(s.Source.Path)
+		name := filepath.Base(source.Path)
 		content, readErr := os.ReadFile(filepath.Join(cfg.migrationDir, name))
 		if readErr != nil {
 			return fmt.Errorf("read migration file %s: %w", name, readErr)
@@ -458,7 +518,7 @@ func runPretend(cmd *cobra.Command, cfg *config) error {
 		cmd.Println("No pending migrations. Database is up to date.")
 		return nil
 	}
-	cmd.Printf("%d pending migration(s). Run 'migrate up' to execute them.\n", pending)
+	cmd.Printf("%d pending migration(s). Run 'migrate up' to execute them (execution still enforces lint checks and version ordering).\n", pending)
 	return nil
 }
 
@@ -474,7 +534,7 @@ func upSection(content string) string {
 	return strings.TrimSpace(content)
 }
 
-func runFresh(cmd *cobra.Command, cfg *config) error {
+func runFresh(cmd *cobra.Command, cfg *config) (retErr error) {
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
@@ -490,14 +550,54 @@ func runFresh(cmd *cobra.Command, cfg *config) error {
 		)
 	}
 
+	// 静态 lint 在触碰数据库前完成：半成品迁移必须在删表之前拦截.
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
+
+	// 全程互斥：获取与其他写类命令相同的 advisory lock 并持有至重建完成，
+	// 保证"删表 → Up"不与任何并发迁移交错.
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		return fmt.Errorf("get *sql.DB from gorm: %w", err)
+	}
+	// 持锁连接之外，删表与迁移还需要至少一条连接；池上限为 1 时会死等到超时，快速拒绝.
+	if sqlDB.Stats().MaxOpenConnections == 1 {
+		return fmt.Errorf(
+			"%w: fresh needs at least 2 connections (one holds the migration lock while dropping and re-applying); increase SetMaxOpenConns",
+			migration.ErrInvalidArgument,
+		)
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migration lock: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("release lock connection: %w", closeErr)
+		}
+	}()
+
+	locker := newMySQLSessionLocker(dbname, goose.DefaultTablename, cfg.logger)
+	if err := locker.SessionLock(ctx, conn); err != nil {
+		return err
+	}
+	// ctx 超时/取消后仍须释放锁，与 goose Provider 的清理语义一致.
+	defer func() {
+		if unlockErr := locker.SessionUnlock(context.WithoutCancel(ctx), conn); unlockErr != nil && retErr == nil {
+			retErr = unlockErr
+		}
+	}()
+
 	cfg.logger.Warn("dropping all tables", "database", dbname)
-	if err := migration.DeleteAllTables(cfg.db); err != nil {
+	if err := migration.DeleteAllTables(ctx, cfg.db); err != nil {
 		return fmt.Errorf("delete all tables: %w", err)
 	}
 	cfg.logger.Info("all tables dropped", "database", dbname)
 
-	// 版本表已被删除，必须构建新 Provider（goose 的版本表创建受实例级 sync.Once 守卫）.
-	provider, err := openProvider(cfg)
+	// 版本表已被删除，必须构建新 Provider（goose 的版本表创建受实例级 sync.Once 守卫）；
+	// 本命令已持有迁移锁，Provider 不再注入 SessionLocker，避免跨连接重复获取死锁.
+	provider, err := newGooseProvider(cfg, false)
 	if err != nil {
 		return err
 	}
