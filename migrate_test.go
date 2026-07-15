@@ -74,6 +74,10 @@ type fakeProvider struct {
 	downErr       error
 	downToResults []*goose.MigrationResult
 	downToErr     error
+	// downSeq 供 --step 多次回滚测试：非 nil 时每次 Down 依次弹出，耗尽后返回
+	// goose.ErrNoCurrentVersion（模拟无可回滚）；为 nil 时回退到 downResult/downErr.
+	downSeq  []*goose.MigrationResult
+	downSeqI int
 }
 
 func (p *fakeProvider) Up(context.Context) ([]*goose.MigrationResult, error) {
@@ -81,6 +85,14 @@ func (p *fakeProvider) Up(context.Context) ([]*goose.MigrationResult, error) {
 }
 
 func (p *fakeProvider) Down(context.Context) (*goose.MigrationResult, error) {
+	if p.downSeq != nil {
+		if p.downSeqI >= len(p.downSeq) {
+			return nil, goose.ErrNoCurrentVersion
+		}
+		result := p.downSeq[p.downSeqI]
+		p.downSeqI++
+		return result, nil
+	}
 	return p.downResult, p.downErr
 }
 
@@ -170,12 +182,12 @@ func TestNewCommandsBuildsBothTrees(t *testing.T) {
 	for _, sub := range cmds.Migrate.Commands() {
 		names[sub.Name()] = true
 	}
-	for _, expected := range []string{"up", "down", "down-to", "reset", "status", "pretend", "fresh", "lint"} {
+	for _, expected := range []string{"up", "down", "down-to", "reset", "refresh", "mark-applied", "status", "pretend", "fresh", "lint"} {
 		if !names[expected] {
 			t.Fatalf("migrate command tree missing subcommand %q, got %v", expected, names)
 		}
 	}
-	for _, removed := range []string{"pending", "refresh", "redo", "version", "up-to", "up-one"} {
+	for _, removed := range []string{"pending", "redo", "version", "up-to", "up-one"} {
 		if names[removed] {
 			t.Fatalf("subcommand %q should not exist in the v1 command surface", removed)
 		}
@@ -252,8 +264,11 @@ func TestWriteCommandsRefuseLintErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{"up"},
 		{"down"},
+		{"down", "--step", "3"},
 		{"down-to", "0"},
 		{"reset"},
+		{"refresh"},
+		{"mark-applied", "--force"},
 		{"fresh", "--force"},
 	} {
 		out, err := executeCommand(cmds.Migrate, args...)
@@ -320,8 +335,8 @@ func TestUpSectionExtractsSQL(t *testing.T) {
 }
 
 func TestVersionMatchesPreReleaseState(t *testing.T) {
-	if Version != "v0.1.0" {
-		t.Fatalf("expected pre-release version v0.1.0, got %s", Version)
+	if Version != "v0.2.0" {
+		t.Fatalf("expected pre-release version v0.2.0, got %s", Version)
 	}
 }
 
@@ -414,7 +429,7 @@ func TestRunDown(t *testing.T) {
 		{
 			name:     "rolls back migration",
 			provider: &fakeProvider{downResult: migrationResult(path, "down")},
-			want:     "Rollback completed.",
+			want:     "Rolled back 1 migration(s).",
 		},
 		{
 			name:     "nothing to roll back",
@@ -440,6 +455,156 @@ func TestRunDown(t *testing.T) {
 				t.Fatalf("unexpected down result: err=%v output=%q", err, out)
 			}
 		})
+	}
+}
+
+// TestRollbackAtMost 直接覆盖多步回滚的循环/计数/命中"无可回滚"即停逻辑（不涉及锁）.
+func TestRollbackAtMost(t *testing.T) {
+	path := "20260714000100_create_users_table.sql"
+
+	t.Run("stops early when nothing left to roll back", func(t *testing.T) {
+		provider := &fakeProvider{downSeq: []*goose.MigrationResult{
+			migrationResult(path, "down"),
+			migrationResult(path, "down"),
+			migrationResult(path, "down"),
+		}}
+		results, err := rollbackAtMost(context.Background(), provider, 5)
+		if err != nil || len(results) != 3 {
+			t.Fatalf("expected 3 rollbacks, got %d (err=%v)", len(results), err)
+		}
+	})
+
+	t.Run("rolls back exactly n when more are applied", func(t *testing.T) {
+		provider := &fakeProvider{downSeq: []*goose.MigrationResult{
+			migrationResult(path, "down"), migrationResult(path, "down"),
+			migrationResult(path, "down"), migrationResult(path, "down"),
+			migrationResult(path, "down"),
+		}}
+		results, err := rollbackAtMost(context.Background(), provider, 2)
+		if err != nil || len(results) != 2 {
+			t.Fatalf("expected 2 rollbacks, got %d (err=%v)", len(results), err)
+		}
+		if provider.downSeqI != 2 {
+			t.Fatalf("expected exactly 2 Down calls, got %d", provider.downSeqI)
+		}
+	})
+
+	t.Run("wraps a real rollback failure", func(t *testing.T) {
+		provider := &fakeProvider{downErr: errors.New("rollback failed")}
+		if _, err := rollbackAtMost(context.Background(), provider, 3); err == nil || !strings.Contains(err.Error(), "migrate down: rollback failed") {
+			t.Fatalf("expected wrapped rollback failure, got %v", err)
+		}
+	})
+}
+
+func TestRunDownStep(t *testing.T) {
+	dir := t.TempDir()
+	writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+
+	t.Run("invalid step is rejected before touching the database", func(t *testing.T) {
+		for _, raw := range []string{"0", "abc"} {
+			_, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "down", "--step", raw)
+			if raw == "0" && !errors.Is(err, migration.ErrInvalidArgument) {
+				t.Fatalf("down --step=0: expected ErrInvalidArgument, got %v", err)
+			}
+			if err == nil {
+				t.Fatalf("down --step=%q: expected error, got nil", raw)
+			}
+		}
+		// 负数需要 -- 分隔，否则被 cobra 解析为 flag.
+		if _, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "down", "--step", "--", "-1"); err == nil {
+			t.Fatal("down --step=-1: expected error, got nil")
+		}
+	})
+
+	t.Run("step > 1 requires at least two connections", func(t *testing.T) {
+		cfg := newTestConfig(t, dir, &fakeProvider{}, nil)
+		sqlDB, err := cfg.db.DB()
+		if err != nil {
+			t.Fatalf("get sql.DB: %v", err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
+
+		_, err = executeConfigCommand(cfg, "down", "--step", "3")
+		if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
+			t.Fatalf("expected multi-step connection refusal, got %v", err)
+		}
+	})
+}
+
+func TestVersionsToMark(t *testing.T) {
+	sources := []*goose.Source{
+		{Version: 20260714000300},
+		{Version: 20260714000100},
+		{Version: 20260714000200},
+		{Version: 0}, // goose 初始化哨兵，必须忽略.
+	}
+	applied := map[int64]time.Time{20260714000100: time.Now()}
+
+	t.Run("returns sorted pending versions", func(t *testing.T) {
+		got := versionsToMark(sources, applied, 0, false)
+		want := []int64{20260714000200, 20260714000300}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("unexpected pending versions: %v", got)
+		}
+	})
+
+	t.Run("--to bounds the upper version", func(t *testing.T) {
+		got := versionsToMark(sources, applied, 20260714000200, true)
+		if len(got) != 1 || got[0] != 20260714000200 {
+			t.Fatalf("expected only version <= to, got %v", got)
+		}
+	})
+
+	t.Run("no pending returns empty", func(t *testing.T) {
+		allApplied := map[int64]time.Time{20260714000100: {}, 20260714000200: {}, 20260714000300: {}}
+		if got := versionsToMark(sources, allApplied, 0, false); len(got) != 0 {
+			t.Fatalf("expected empty, got %v", got)
+		}
+	})
+}
+
+func TestRunMarkAppliedValidation(t *testing.T) {
+	dir := t.TempDir()
+	appliedPath := writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	provider := &fakeProvider{sources: []*goose.Source{{Path: appliedPath, Version: 20260714000100}}}
+
+	t.Run("refuses without --force", func(t *testing.T) {
+		_, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "mark-applied")
+		if !errors.Is(err, migration.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument without --force, got %v", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("refusal should mention --force, got %v", err)
+		}
+	})
+
+	t.Run("rejects invalid --to", func(t *testing.T) {
+		for _, raw := range []string{"abc", "0", "1.5"} {
+			_, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "mark-applied", "--force", "--to", raw)
+			if !errors.Is(err, migration.ErrInvalidArgument) {
+				t.Fatalf("mark-applied --to %q: expected ErrInvalidArgument, got %v", raw, err)
+			}
+		}
+	})
+	// 无 pending 的成功 no-op、幂等与实际写入均在锁内，见集成测试 TestIntegrationMarkAppliedBaseline.
+}
+
+func TestRunRefreshRejectsSingleConnectionPool(t *testing.T) {
+	dir := t.TempDir()
+	writeValidMigration(t, dir, "20260714000100_create_users_table.sql")
+	cfg := newTestConfig(t, dir, &fakeProvider{}, nil)
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
+
+	_, err = executeConfigCommand(cfg, "refresh")
+	if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
+		t.Fatalf("expected single-connection refusal, got %v", err)
 	}
 }
 

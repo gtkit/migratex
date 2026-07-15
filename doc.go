@@ -18,8 +18,10 @@
 // migratex 负责命令封装、文件生成、静态 lint、孤儿版本检测与
 // MySQL advisory lock 并发互斥.
 //
-// 并发安全：写类命令（up/down/down-to/reset/fresh）之间由 MySQL GET_LOCK
-// 互斥；读类命令（status/pretend/lint）不获取锁，可与迁移并行执行.
+// 并发安全：写类命令（up/down/down-to/reset/refresh/mark-applied/fresh）之间由
+// MySQL GET_LOCK 互斥；读类命令（status/pretend/lint）不获取锁，可与迁移并行执行.
+// refresh 在单锁内先回滚全部再重跑全部；mark-applied 只把 pending 版本写入 goose
+// 版本表标记为已应用、不执行迁移 SQL，用于 baseline 已存在等价 schema 的存量库.
 //
 // 设计约束：迁移文件与业务 model 解耦（显式 SQL 固定迁移语义），
 // 保证 fresh、测试库初始化和灾备重建可以从零重放全部历史迁移；

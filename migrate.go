@@ -22,7 +22,7 @@ import (
 )
 
 // Commands 是构建好的命令树集合.
-// Migrate 对应 `migrate` 命令（up/down/down-to/reset/status/pretend/fresh/lint），
+// Migrate 对应 `migrate` 命令（up/down/down-to/reset/refresh/mark-applied/status/pretend/fresh/lint），
 // Make 对应 `make` 命令（model/migration/ddl/cmd）.
 // 调用方按需挂载：生产二进制可只挂 Migrate，把代码生成排除在外.
 type Commands struct {
@@ -153,9 +153,10 @@ func defaultConfig() *config {
 // 每次调用返回独立的命令树，同一进程内多次调用互不影响.
 //
 // 并发安全：读类命令（status/pretend/lint）只读——不获取迁移锁、不创建版本表、
-// 无任何数据库写入，可与迁移并行执行；写类命令（up/down/down-to/reset/fresh）
-// 之间由 MySQL advisory lock 互斥（fresh 从删表起全程持锁），且执行前会对迁移目录
-// 强制静态 lint，存在 error 级问题（如 empty_up/empty_down 半成品）时拒绝触碰数据库.
+// 无任何数据库写入，可与迁移并行执行；写类命令（up/down/down-to/reset/refresh/mark-applied/fresh）
+// 之间由 MySQL advisory lock 互斥（fresh 从删表起、refresh 从回滚起、mark-applied 写版本表期间全程持锁），
+// 且执行前会对迁移目录强制静态 lint，存在 error 级问题（如 empty_up/empty_down 半成品）时拒绝触碰数据库.
+// mark-applied 只写 goose 版本表、不执行迁移 SQL，用于 baseline 已存在等价 schema 的存量库.
 func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: database connection is required", migration.ErrInvalidArgument)
@@ -210,12 +211,13 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 
 	down := &cobra.Command{
 		Use:   "down",
-		Short: "Roll back the most recently applied migration",
+		Short: "Roll back applied migrations (default the most recent one; --step rolls back at most N)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runDown(cmd, cfg)
 		},
 	}
+	down.Flags().Int("step", 1, "Roll back at most N applied migrations (must be >= 1); fewer applied is not an error")
 
 	downTo := &cobra.Command{
 		Use:   "down-to <version>",
@@ -263,6 +265,26 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 	}
 	fresh.Flags().Bool("force", false, "Required to actually drop all tables; without it fresh refuses to run")
 
+	refresh := &cobra.Command{
+		Use:   "refresh",
+		Short: "Roll back all migrations then re-apply them in one lock (runs every Down; may drop columns/tables and data)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runRefresh(cmd, cfg)
+		},
+	}
+
+	markApplied := &cobra.Command{
+		Use:   "mark-applied",
+		Short: "Mark pending migrations as applied WITHOUT running their SQL (baseline an existing database)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runMarkApplied(cmd, cfg)
+		},
+	}
+	markApplied.Flags().Bool("force", false, "Required to record versions without executing SQL; without it mark-applied refuses to run")
+	markApplied.Flags().String("to", "", "Only mark pending versions <= this version as applied (default: all pending)")
+
 	lint := &cobra.Command{
 		Use:   "lint",
 		Short: "Statically lint migration files (no database connection required)",
@@ -273,7 +295,7 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 	}
 	lint.Flags().Bool("strict", false, "Fail on warnings as well as errors")
 
-	root.AddCommand(up, down, downTo, reset, status, pretend, fresh, lint)
+	root.AddCommand(up, down, downTo, reset, refresh, markApplied, status, pretend, fresh, lint)
 	return root
 }
 
@@ -326,28 +348,85 @@ func runUp(cmd *cobra.Command, cfg *config) error {
 }
 
 func runDown(cmd *cobra.Command, cfg *config) error {
+	step, err := cmd.Flags().GetInt("step")
+	if err != nil {
+		return err
+	}
+	if step < 1 {
+		return fmt.Errorf("%w: --step must be a positive integer, got %d", migration.ErrInvalidArgument, step)
+	}
+
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
 	if err := lintBeforeWrite(cfg); err != nil {
 		return err
 	}
-	provider, err := openProvider(cfg)
-	if err != nil {
-		return err
-	}
 
-	result, err := provider.Down(ctx)
-	if err != nil {
-		if isNothingToRollback(err) {
-			cmd.Println("Nothing to roll back.")
-			return nil
+	// step==1：单条回滚，goose 在该次 Down 内自持锁即保证原子，1 条连接足够，保持默认行为.
+	if step == 1 {
+		provider, err := openProvider(cfg)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("migrate down: %w", err)
+		results, err := rollbackAtMost(ctx, provider, 1)
+		if err != nil {
+			return err
+		}
+		return reportRollback(cmd, results)
 	}
 
-	printResults(cmd, []*goose.MigrationResult{result})
-	cmd.Println("Rollback completed.")
+	// step>1：多条回滚必须原子且与其他写命令互斥——外层一次性持锁，锁内用未注入锁的
+	// Provider 循环，避免每次 Down 各自加解锁导致锁在两步之间被释放、被并发迁移交错.
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		return fmt.Errorf("get *sql.DB from gorm: %w", err)
+	}
+	if sqlDB.Stats().MaxOpenConnections == 1 {
+		return fmt.Errorf(
+			"%w: down --step > 1 needs at least 2 connections (one holds the migration lock while rolling back); increase SetMaxOpenConns",
+			migration.ErrInvalidArgument,
+		)
+	}
+
+	return withMigrationLock(ctx, cfg, func(_ *sql.Conn) error {
+		provider, err := cfg.providerOpener(cfg, false)
+		if err != nil {
+			return err
+		}
+		results, err := rollbackAtMost(ctx, provider, step)
+		if err != nil {
+			return err
+		}
+		return reportRollback(cmd, results)
+	})
+}
+
+// rollbackAtMost 最多回滚 n 条：逐条 Down，命中"无可回滚"即停并返回实际结果.
+func rollbackAtMost(ctx context.Context, provider migrationProvider, n int) ([]*goose.MigrationResult, error) {
+	// 本文件 import 的 make 包遮蔽了内建 make，用 var + append.
+	var results []*goose.MigrationResult
+	for range n {
+		result, err := provider.Down(ctx)
+		if err != nil {
+			if isNothingToRollback(err) {
+				break
+			}
+			return nil, fmt.Errorf("migrate down: %w", err)
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+// reportRollback 统一输出回滚结果：无可回滚给成功提示，否则打印各条并汇总实际数量.
+func reportRollback(cmd *cobra.Command, results []*goose.MigrationResult) error {
+	if len(results) == 0 {
+		cmd.Println("Nothing to roll back.")
+		return nil
+	}
+	printResults(cmd, results)
+	cmd.Printf("Rolled back %d migration(s).\n", len(results))
 	return nil
 }
 
@@ -640,6 +719,225 @@ func runFresh(cmd *cobra.Command, cfg *config) (retErr error) {
 	printResults(cmd, results)
 	cmd.Printf("Fresh migration completed (%d applied).\n", len(results))
 	return nil
+}
+
+func runRefresh(cmd *cobra.Command, cfg *config) error {
+	ctx, cancel := newContext(cfg)
+	defer cancel()
+
+	// 静态 lint 在触碰数据库前完成：半成品迁移必须在回滚之前拦截.
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
+
+	// 与 fresh 相同：持锁连接之外，DownTo/Up 还需至少一条连接；池上限为 1 时会死等到超时，快速拒绝.
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		return fmt.Errorf("get *sql.DB from gorm: %w", err)
+	}
+	if sqlDB.Stats().MaxOpenConnections == 1 {
+		return fmt.Errorf(
+			"%w: refresh needs at least 2 connections (one holds the migration lock while rolling back and re-applying); increase SetMaxOpenConns",
+			migration.ErrInvalidArgument,
+		)
+	}
+
+	return withMigrationLock(ctx, cfg, func(_ *sql.Conn) error {
+		// 已手工持锁：Provider 不再注入 SessionLocker，避免跨连接重复获取同名锁死锁.
+		provider, err := cfg.providerOpener(cfg, false)
+		if err != nil {
+			return err
+		}
+		downResults, err := provider.DownTo(ctx, 0)
+		if err != nil {
+			return fmt.Errorf("migrate refresh (rollback): %w", err)
+		}
+		upResults, err := provider.Up(ctx)
+		if err != nil {
+			return fmt.Errorf("migrate refresh (apply): %w", err)
+		}
+
+		printResults(cmd, downResults)
+		printResults(cmd, upResults)
+		cmd.Printf("Refresh completed (%d rolled back, %d applied).\n", len(downResults), len(upResults))
+		return nil
+	})
+}
+
+func runMarkApplied(cmd *cobra.Command, cfg *config) error {
+	force, err := cmd.Flags().GetBool("force")
+	if err != nil {
+		return err
+	}
+	if !force {
+		return fmt.Errorf(
+			"%w: mark-applied records versions without executing their SQL and can hide schema drift; re-run with --force to confirm",
+			migration.ErrInvalidArgument,
+		)
+	}
+
+	rawTo, err := cmd.Flags().GetString("to")
+	if err != nil {
+		return err
+	}
+	rawTo = strings.TrimSpace(rawTo)
+	hasTo := rawTo != ""
+	var toVersion int64
+	if hasTo {
+		toVersion, err = strconv.ParseInt(rawTo, 10, 64)
+		if err != nil || toVersion <= 0 {
+			return fmt.Errorf("%w: --to must be a positive integer version, got %q", migration.ErrInvalidArgument, rawTo)
+		}
+	}
+
+	ctx, cancel := newContext(cfg)
+	defer cancel()
+
+	if err := lintBeforeWrite(cfg); err != nil {
+		return err
+	}
+	provider, err := openProvider(cfg)
+	if err != nil {
+		return err
+	}
+	sources := provider.ListSources()
+
+	// 读取已应用集合、计算待标记版本、写入版本表——全部在同一把迁移锁内完成，
+	// 避免"锁外算快照、锁内写入"之间被并发 up/down 改变已应用集合的竞态.
+	marked := 0
+	lockErr := withMigrationLock(ctx, cfg, func(conn *sql.Conn) error {
+		if err := ensureVersionTable(ctx, conn); err != nil {
+			return err
+		}
+		applied, err := cfg.versionReader(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		versions := versionsToMark(sources, applied, toVersion, hasTo)
+		if len(versions) == 0 {
+			cmd.Println("No pending migrations to mark as applied.")
+			return nil
+		}
+		cmd.Println("Marking the following migration version(s) as applied WITHOUT running their SQL:")
+		for _, v := range versions {
+			cmd.Printf("  %d\n", v)
+		}
+		if err := insertAppliedVersions(ctx, conn, versions); err != nil {
+			return err
+		}
+		marked = len(versions)
+		return nil
+	})
+	if lockErr != nil {
+		return fmt.Errorf("migrate mark-applied: %w", lockErr)
+	}
+	if marked > 0 {
+		cmd.Printf("Marked %d migration(s) as applied.\n", marked)
+	}
+	return nil
+}
+
+// versionsToMark 计算待标记为已应用的版本：源文件中版本号为正、当前处于 pending
+// （不在 applied 集合）、且给定 --to 时不超过上界的版本，按升序返回.
+func versionsToMark(sources []*goose.Source, applied map[int64]time.Time, toVersion int64, hasTo bool) []int64 {
+	// 本文件 import 的 make 包遮蔽了内建 make，用 var + append.
+	var versions []int64
+	for _, source := range sources {
+		if source.Version <= 0 {
+			continue
+		}
+		if _, ok := applied[source.Version]; ok {
+			continue
+		}
+		if hasTo && source.Version > toVersion {
+			continue
+		}
+		versions = append(versions, source.Version)
+	}
+	slices.Sort(versions)
+	return versions
+}
+
+// ensureVersionTable 在持锁连接上创建 goose 版本表（若不存在）. 建表 DDL 对齐 goose MySQL
+// 方言（github.com/pressly/goose/v3 internal/dialects/mysql.go），使 status/up 能识别记录.
+// 不写入 goose 的 version 0 哨兵行：该行仅在 TableExists 探测不受支持时作为存在性回退，
+// 而 MySQL 方言支持 TableExists，goose 永不读它；migratex 的版本读取亦恒过滤 version_id > 0.
+func ensureVersionTable(ctx context.Context, conn *sql.Conn) error {
+	createSQL := fmt.Sprintf(
+		"CREATE TABLE IF NOT EXISTS `%s` ("+
+			"id bigint(20) unsigned NOT NULL AUTO_INCREMENT, "+
+			"version_id bigint NOT NULL, "+
+			"is_applied boolean NOT NULL, "+
+			"tstamp timestamp NULL default now(), "+
+			"PRIMARY KEY(id))",
+		goose.DefaultTablename,
+	)
+	if _, err := conn.ExecContext(ctx, createSQL); err != nil {
+		return fmt.Errorf("ensure version table: %w", err)
+	}
+	return nil
+}
+
+// insertAppliedVersions 在持锁连接上以单个事务幂等写入 is_applied 记录，全成或全败——
+// 任一条失败则整体回滚，不留部分 baseline. 已存在的 version_id 由 NOT EXISTS 跳过.
+func insertAppliedVersions(ctx context.Context, conn *sql.Conn, versions []int64) (retErr error) {
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO `%s` (version_id, is_applied) SELECT ?, TRUE FROM DUAL "+
+			"WHERE NOT EXISTS (SELECT 1 FROM `%s` WHERE version_id = ?)",
+		goose.DefaultTablename, goose.DefaultTablename,
+	)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin mark-applied transaction: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+				retErr = fmt.Errorf("%w; rollback failed: %w", retErr, rbErr)
+			}
+		}
+	}()
+
+	for _, v := range versions {
+		if _, err := tx.ExecContext(ctx, insertSQL, v, v); err != nil {
+			return fmt.Errorf("mark version %d applied: %w", v, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit mark-applied transaction: %w", err)
+	}
+	return nil
+}
+
+// withMigrationLock 获取写类命令共享的 MySQL advisory lock，在持锁连接上运行 fn，
+// 并保证释放锁与归还连接；ctx 被取消后仍用脱离 ctx 释放锁，与 goose 清理语义一致.
+func withMigrationLock(ctx context.Context, cfg *config, fn func(lockConn *sql.Conn) error) (retErr error) {
+	sqlDB, err := cfg.db.DB()
+	if err != nil {
+		return fmt.Errorf("get *sql.DB from gorm: %w", err)
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migration lock: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("release lock connection: %w", closeErr)
+		}
+	}()
+
+	locker := newMySQLSessionLocker(migration.CurrentDatabase(cfg.db), goose.DefaultTablename, cfg.logger)
+	if err := locker.SessionLock(ctx, conn); err != nil {
+		return err
+	}
+	defer func() {
+		if unlockErr := locker.SessionUnlock(context.WithoutCancel(ctx), conn); unlockErr != nil && retErr == nil {
+			retErr = unlockErr
+		}
+	}()
+
+	return fn(conn)
 }
 
 func runLint(cmd *cobra.Command, cfg *config) error {

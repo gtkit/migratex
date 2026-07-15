@@ -36,6 +36,10 @@ func openMySQLForIntegration(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() {
 		_ = migration.DeleteAllTables(context.Background(), db)
+		// 关闭连接池，避免整个集成套件累积数十个未释放的池，在 -race 下造成连接压力.
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
 	})
 	return db
 }
@@ -413,9 +417,24 @@ func TestIntegrationFreshWaitsForMigrationLock(t *testing.T) {
 	if _, err := executeCommand(shortCmds.Migrate, "fresh", "--force"); err == nil {
 		t.Fatal("fresh must fail while another session holds the migration lock")
 	}
-	if !db.Migrator().HasTable("users") {
+	// 直接查存在性并要求查询本身成功：不用 db.Migrator().HasTable——它会吞掉瞬时
+	// 查询错误并返回 false，把 -race 下的连接抖动误报成"表被删"造成 flaky.
+	if !usersTableExists(t, db) {
 		t.Fatal("fresh must not drop any table before acquiring the migration lock")
 	}
+}
+
+// usersTableExists 直接查询 users 基表是否存在；查询本身失败时 fail loudly（而非静默 false）.
+func usersTableExists(t *testing.T, db *gorm.DB) bool {
+	t.Helper()
+	var count int64
+	if err := db.Raw(
+		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = 'users'",
+		migration.CurrentDatabase(db),
+	).Scan(&count).Error; err != nil {
+		t.Fatalf("check users table existence: %v", err)
+	}
+	return count == 1
 }
 
 func TestIntegrationFreshRequiresTwoConnections(t *testing.T) {
@@ -484,6 +503,201 @@ func TestIntegrationFreshPreservesViews(t *testing.T) {
 	}
 	if views != 1 {
 		t.Fatal("fresh must not issue DROP TABLE against views")
+	}
+}
+
+func TestIntegrationDownStep(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	// step 超过已应用数：回滚全部两条并成功返回实际数量.
+	out, err := executeCommand(cmds.Migrate, "down", "--step", "5")
+	if err != nil {
+		t.Fatalf("down --step=5: %v", err)
+	}
+	if !strings.Contains(out, "Rolled back 2 migration(s).") {
+		t.Fatalf("down --step should report actual rollback count, got:\n%s", out)
+	}
+	if db.Migrator().HasTable("users") {
+		t.Fatal("down --step=5 should roll back all applied migrations")
+	}
+}
+
+func TestIntegrationRefresh(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+	if err := db.Exec("INSERT INTO users (name) VALUES ('alice')").Error; err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+
+	// refresh 无需 --force：单锁内全部 Down 再全部 Up.
+	out, err := executeCommand(cmds.Migrate, "refresh")
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if !strings.Contains(out, "Refresh completed (2 rolled back, 2 applied).") {
+		t.Fatalf("refresh should report rollback and apply counts, got:\n%s", out)
+	}
+	if !db.Migrator().HasTable("users") || !db.Migrator().HasColumn("users", "email") {
+		t.Fatal("refresh should re-apply all migrations")
+	}
+	// refresh 经各迁移 Down 回滚（含 DROP TABLE），数据被清空.
+	var count int64
+	if err := db.Table("users").Count(&count).Error; err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("refresh should wipe data via Down, got %d rows", count)
+	}
+}
+
+func TestIntegrationMarkAppliedBaseline(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	// 模拟存量库：手工建出与首个迁移等价的 users 表（迁移本身未执行）.
+	if err := db.Exec("CREATE TABLE users (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL DEFAULT '')").Error; err != nil {
+		t.Fatalf("pre-create users: %v", err)
+	}
+
+	if _, err := executeCommand(cmds.Migrate, "mark-applied"); !errors.Is(err, migration.ErrInvalidArgument) {
+		t.Fatalf("mark-applied without --force must refuse, got %v", err)
+	}
+
+	// baseline 到 v1：仅标记 create_users_table，不执行其 SQL（否则重复建表会报错）.
+	out, err := executeCommand(cmds.Migrate, "mark-applied", "--force", "--to", "20260713000100")
+	if err != nil {
+		t.Fatalf("mark-applied --to: %v", err)
+	}
+	if !strings.Contains(out, "20260713000100") || strings.Contains(out, "20260713000200") {
+		t.Fatalf("mark-applied --to should mark only v1, got:\n%s", out)
+	}
+
+	var v1 int64
+	if err := db.Table("goose_db_version").Where("version_id = ?", 20260713000100).Count(&v1).Error; err != nil {
+		t.Fatalf("count v1: %v", err)
+	}
+	if v1 != 1 {
+		t.Fatalf("baseline version should be recorded exactly once, got %d", v1)
+	}
+
+	// up 只跑剩余的 v2（add_email）；users 已存在，若 v1 被真正执行会撞重复建表.
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up after baseline: %v", err)
+	}
+	if !db.Migrator().HasColumn("users", "email") {
+		t.Fatal("up should apply the remaining pending migration")
+	}
+
+	// 幂等：全部已应用后再 mark-applied，无待标记项.
+	out, err = executeCommand(cmds.Migrate, "mark-applied", "--force")
+	if err != nil || !strings.Contains(out, "No pending migrations to mark as applied.") {
+		t.Fatalf("second mark-applied should be a no-op, err=%v output=%q", err, out)
+	}
+}
+
+func TestIntegrationDownStepPartial(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	writeIntegrationMigration(t, dir, "20260713000300_add_status_to_users_table.sql",
+		"-- +goose NO TRANSACTION\n\n-- +goose Up\nALTER TABLE users ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT '';\n\n-- +goose Down\nALTER TABLE users DROP COLUMN status;\n")
+	cmds := newIntegrationCommands(t, db, dir)
+
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	// 已应用 3 条，--step=2 只回滚最新 2 条（status、email），create_users 保留.
+	out, err := executeCommand(cmds.Migrate, "down", "--step", "2")
+	if err != nil {
+		t.Fatalf("down --step=2: %v", err)
+	}
+	if !strings.Contains(out, "Rolled back 2 migration(s).") {
+		t.Fatalf("down --step=2 should roll back exactly 2, got:\n%s", out)
+	}
+	if db.Migrator().HasColumn("users", "email") || db.Migrator().HasColumn("users", "status") {
+		t.Fatal("down --step=2 should roll back the latest two migrations")
+	}
+	if !db.Migrator().HasTable("users") {
+		t.Fatal("down --step=2 must keep the oldest migration applied")
+	}
+}
+
+func TestIntegrationDownStepWaitsForMigrationLock(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	cmds := newIntegrationCommands(t, db, dir)
+	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	// 另一会话持锁期间，down --step>1 必须等待外层迁移锁（证明多步回滚全程持锁、
+	// 不在两步之间释放）；短超时下获取失败且不回滚任何迁移.
+	release := holdMigrationLock(t, db)
+	defer release()
+
+	shortCmds, err := NewCommands(db,
+		WithMigrationDir(dir),
+		WithTimeout(3*time.Second),
+		WithLogger(&migration.NopLogger{}),
+	)
+	if err != nil {
+		t.Fatalf("new commands: %v", err)
+	}
+	if _, err := executeCommand(shortCmds.Migrate, "down", "--step", "3"); err == nil {
+		t.Fatal("down --step must fail while another session holds the migration lock")
+	}
+	if !db.Migrator().HasColumn("users", "email") {
+		t.Fatal("down --step must not roll back anything before acquiring the migration lock")
+	}
+}
+
+func TestIntegrationMarkAppliedRollsBackOnFailure(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	writeIntegrationMigration(t, dir, "20260713000200_add_email_to_users_table.sql", integrationAddEmail)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	// 预置版本表并加 CHECK 约束拒绝第二个版本：mark-applied 批量写入时第二条必失败.
+	if err := db.Exec("CREATE TABLE goose_db_version (" +
+		"id bigint(20) unsigned NOT NULL AUTO_INCREMENT, version_id bigint NOT NULL, " +
+		"is_applied boolean NOT NULL, tstamp timestamp NULL default now(), PRIMARY KEY(id), " +
+		"CONSTRAINT chk_reject_v2 CHECK (version_id <> 20260713000200))").Error; err != nil {
+		t.Fatalf("pre-create version table with check: %v", err)
+	}
+
+	// 待标记 [v1, v2]：v1 可插入、v2 触发 CHECK 失败 → 整个事务回滚，一行都不留.
+	if _, err := executeCommand(cmds.Migrate, "mark-applied", "--force"); err == nil {
+		t.Fatal("mark-applied must fail when an insert violates a constraint")
+	}
+	var rows int64
+	if err := db.Table("goose_db_version").Where("version_id > 0").Count(&rows).Error; err != nil {
+		t.Fatalf("count version rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("failed mark-applied must roll back all inserts (atomic), found %d rows", rows)
 	}
 }
 
