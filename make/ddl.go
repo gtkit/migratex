@@ -146,7 +146,111 @@ func normalizeDDLStatement(sql string) string {
 	if !strings.HasSuffix(sql, ";") {
 		sql += ";"
 	}
-	return sql
+	return formatCreateTableDDL(sql)
+}
+
+// formatCreateTableDDL 把单行 CREATE TABLE 语句的列/约束按顶层逗号拆成多行并缩进两空格，
+// 使建表 DDL 结构清晰、可读。仅调整排版，不改动任何 SQL 语义；语句不是 CREATE TABLE、
+// 括号不成对或只有单列时原样返回，绝不产出无法解析的 SQL。
+func formatCreateTableDDL(sql string) string {
+	if !strings.HasPrefix(strings.ToUpper(sql), "CREATE TABLE") {
+		return sql
+	}
+	open, closeIdx := outerParenSpan(sql)
+	if open < 0 || closeIdx < 0 {
+		return sql
+	}
+	items := splitTopLevelCommas(sql[open+1 : closeIdx])
+	if len(items) <= 1 {
+		return sql
+	}
+
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(sql[:open], " "))
+	b.WriteString(" (\n")
+	for i, item := range items {
+		b.WriteString("  ")
+		b.WriteString(strings.TrimSpace(item))
+		if i < len(items)-1 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteByte(')')
+	b.WriteString(sql[closeIdx+1:])
+	return b.String()
+}
+
+// outerParenSpan 返回最外层一对括号的下标（开、闭）。跳过反引号/引号内容，
+// 括号不成对时闭括号返回 -1。
+func outerParenSpan(s string) (open, closeIdx int) {
+	open, closeIdx = -1, -1
+	depth := 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '`', '\'', '"':
+			i = skipQuoted(s, i)
+			continue
+		case '(':
+			if depth == 0 {
+				open = i
+			}
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return open, i
+			}
+		}
+		i++
+	}
+	return open, closeIdx
+}
+
+// splitTopLevelCommas 按嵌套深度为 0 的逗号切分，保留 datetime(3)、DECIMAL(10,2)、
+// PRIMARY KEY(...) 等括号内逗号不被拆开；跳过反引号/引号内容。
+func splitTopLevelCommas(s string) []string {
+	var items []string
+	depth, start := 0, 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '`', '\'', '"':
+			i = skipQuoted(s, i)
+			continue
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				items = append(items, s[start:i])
+				start = i + 1
+			}
+		}
+		i++
+	}
+	return append(items, s[start:])
+}
+
+// skipQuoted 从引号起始位置 i（s[i] 为反引号、单引号或双引号）跳到闭合引号之后的
+// 下一个下标：反引号内按双写转义，单/双引号内按反斜杠转义与双写转义处理；未闭合时返回串尾。
+func skipQuoted(s string, i int) int {
+	quote := s[i]
+	for i++; i < len(s); i++ {
+		c := s[i]
+		if quote != '`' && c == '\\' {
+			i++ // 跳过被转义字符
+			continue
+		}
+		if c == quote {
+			if i+1 < len(s) && s[i+1] == quote {
+				i++ // 双写转义，跳过成对引号
+				continue
+			}
+			return i + 1
+		}
+	}
+	return i
 }
 
 type ddlTarget struct {

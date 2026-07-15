@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `make ddl`、`make ddl diff` 与 `make migration create_<table>_table --from-model` 生成的 `CREATE TABLE` 语句改为多行缩进排版（每个列/约束独占一行），结构清晰、便于审阅；仅调整排版，SQL 语义不变
+
 ## [0.2.0] - 2026-07-15
 
 ### Added
