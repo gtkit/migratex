@@ -4,9 +4,14 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-07-15
+
 ### Added
 
 - `make migration create_<table>_table --from-model` 可从已注册的 GORM 模型生成固定的可执行 SQL 建表迁移，并生成对应的回滚语句
+- `migrate down --step=N`：一次最多回滚 N 条已应用迁移（默认 1），已应用不足 N 条时回滚全部并成功
+- `migrate refresh`：单锁内先回滚全部再重跑全部（走各迁移 Down/Up，不删表）；会执行所有 Down、可能删除字段/表与数据，非常规生产命令
+- `migrate mark-applied [--to <version>] --force`：把 pending 版本标记为已应用而不执行迁移 SQL，用于 baseline 已存在等价 schema 的存量数据库
 
 ## [0.1.0] - 2026-07-14
 
