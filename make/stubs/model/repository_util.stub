@@ -2,43 +2,48 @@ package {{PackageName}}
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"{{ModelsImportPath}}"
 	"{{ProjectName}}/internal/pkg/paginator"
+
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-func (r *Repository) Get(ctx context.Context, idstr string) ({{VariableName}} {{ModelPackageName}}.{{StructName}}) {
-	r.mdbCtx(ctx).Where("id", idstr).First(&{{VariableName}})
-	return
+// Get 按主键查询 {{StructName}}。
+// found=false 表示记录不存在（非错误，由调用方决定缺省策略）；
+// err 仅在数据库访问真正失败时返回，调用方据此区分「没找到」与「库故障」。
+func (r *Repository) Get(ctx context.Context, idstr string) ({{VariableName}} {{ModelPackageName}}.{{StructName}}, found bool, err error) {
+	err = r.mdbCtx(ctx).Where("id", idstr).First(&{{VariableName}}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return {{ModelPackageName}}.{{StructName}}{}, false, nil
+	}
+	if err != nil {
+		return {{ModelPackageName}}.{{StructName}}{}, false, fmt.Errorf("get {{VariableName}} %s: %w", idstr, err)
+	}
+	return {{VariableName}}, true, nil
 }
 
-func (r *Repository) GetBy(ctx context.Context, field, value string) ({{VariableName}} {{ModelPackageName}}.{{StructName}}) {
-	r.mdbCtx(ctx).Where(fmt.Sprintf("%s = ?", field), value).First(&{{VariableName}})
-	return
-}
-
-func (r *Repository) All(ctx context.Context) ({{VariableNamePlural}} []{{ModelPackageName}}.{{StructName}}) {
-	r.mdbCtx(ctx).Find(&{{VariableNamePlural}})
-	return
-}
-
-func (r *Repository) IsExist(ctx context.Context, field, value string) bool {
+// ExistsByID 判断指定主键的 {{StructName}} 是否存在。
+// 用强类型主键代替动态字段名 IsExist(field, value)，无需字段白名单即天然免于 SQL 注入。
+func (r *Repository) ExistsByID(ctx context.Context, id int64) (bool, error) {
 	var count int64
-	r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{}).Where(fmt.Sprintf("%s = ?", field), value).Count(&count)
-	return count > 0
+	if err := r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{}).
+		Where("id = ?", id).
+		Count(&count).Error; err != nil {
+		return false, fmt.Errorf("check {{VariableName}} exists by id %d: %w", id, err)
+	}
+	return count > 0, nil
 }
 
+// Paginate 分页查询 {{StructName}} 列表。
 func (r *Repository) Paginate(ctx context.Context, baseURL string, pagination paginator.Pagination, args ...paginator.Option) (*{{ModelPackageName}}.{{StructName}}ListPaging, error) {
-	var (
-		{{VariableNamePlural}} []*{{ModelPackageName}}.{{StructName}}
-		paging               paginator.Paging
-		err                  error
-	)
+	var {{VariableNamePlural}} []*{{ModelPackageName}}.{{StructName}}
 
 	db := r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{})
-	paging, err = paginator.Paginate(db, &{{VariableNamePlural}}, baseURL, paginator.Pagination{
+	paging, err := paginator.Paginate(db, &{{VariableNamePlural}}, baseURL, paginator.Pagination{
 		Page:     pagination.Page,
 		PageSize: pagination.PageSize,
 		Order:    "desc",
@@ -53,7 +58,7 @@ func (r *Repository) Paginate(ctx context.Context, baseURL string, pagination pa
 	}, nil
 }
 
-// CreateOrUpdate 创建或更新.
+// CreateOrUpdate 创建或更新 {{StructName}}。
 func (r *Repository) CreateOrUpdate(ctx context.Context, entity *{{ModelPackageName}}.{{StructName}}, primaryKey string, updateColumns []string) error {
 	return r.mdbCtx(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: primaryKey}},

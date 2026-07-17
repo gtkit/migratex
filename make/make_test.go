@@ -1,7 +1,9 @@
 package make
 
 import (
+	"bytes"
 	"errors"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -31,11 +33,13 @@ func TestMakeModelGeneratesReferenceLayoutByDefault(t *testing.T) {
 		filepath.Join(tmpDir, "internal/models/user.go"),
 		filepath.Join(tmpDir, "internal/repository/user/user_i.go"),
 		filepath.Join(tmpDir, "internal/repository/user/user_util.go"),
+		filepath.Join(tmpDir, "internal/repository/dbtx/dbtx.go"),
 	}
 
 	for _, filePath := range expectedFiles {
 		assertFileExists(t, filePath)
 		assertGoFileParses(t, filePath)
+		assertGoFileFormatted(t, filePath)
 	}
 
 	modelContent := readFile(t, filepath.Join(tmpDir, "internal/models/user.go"))
@@ -46,9 +50,72 @@ func TestMakeModelGeneratesReferenceLayoutByDefault(t *testing.T) {
 		t.Fatalf("generated model should declare users table, got:\n%s", modelContent)
 	}
 
+	repoIContent := readFile(t, filepath.Join(tmpDir, "internal/repository/user/user_i.go"))
+	if !strings.Contains(repoIContent, "return dbtx.DB(ctx, r.db)") {
+		t.Fatalf("mdbCtx should route through dbtx.DB, got:\n%s", repoIContent)
+	}
+	if !strings.Contains(repoIContent, `"example.com/testapp/internal/repository/dbtx"`) {
+		t.Fatalf("repository should import derived dbtx path, got:\n%s", repoIContent)
+	}
+
+	dbtxContent := readFile(t, filepath.Join(tmpDir, "internal/repository/dbtx/dbtx.go"))
+	if !strings.Contains(dbtxContent, "package dbtx") || !strings.Contains(dbtxContent, "func DB(") || !strings.Contains(dbtxContent, "func NewManager(") {
+		t.Fatalf("dbtx support file should expose DB/NewManager, got:\n%s", dbtxContent)
+	}
+
 	repositoryContent := readFile(t, filepath.Join(tmpDir, "internal/repository/user/user_util.go"))
 	if !strings.Contains(repositoryContent, `"example.com/testapp/internal/models"`) {
 		t.Fatalf("repository should import configured models path, got:\n%s", repositoryContent)
+	}
+	if !strings.Contains(repositoryContent, "(user models.User, found bool, err error)") {
+		t.Fatalf("Get should return (model, found, err), got:\n%s", repositoryContent)
+	}
+	if !strings.Contains(repositoryContent, "func (r *Repository) ExistsByID(ctx context.Context, id int64) (bool, error)") {
+		t.Fatalf("repository should expose strongly-typed ExistsByID, got:\n%s", repositoryContent)
+	}
+	for _, banned := range []string{"func (r *Repository) IsExist(", "func (r *Repository) GetBy(", "func (r *Repository) All("} {
+		if strings.Contains(repositoryContent, banned) {
+			t.Fatalf("repository should not contain %q, got:\n%s", banned, repositoryContent)
+		}
+	}
+}
+
+func TestMakeModelDbtxTracksRepositoryDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	executeMakeCommand(t, cfg, "--repository-dir", "internal/repo", "model", "user")
+
+	dbtxPath := filepath.Join(tmpDir, "internal/repo/dbtx/dbtx.go")
+	assertFileExists(t, dbtxPath)
+	assertGoFileParses(t, dbtxPath)
+
+	repoIContent := readFile(t, filepath.Join(tmpDir, "internal/repo/user/user_i.go"))
+	if !strings.Contains(repoIContent, `"example.com/testapp/internal/repo/dbtx"`) {
+		t.Fatalf("dbtx import must track --repository-dir, got:\n%s", repoIContent)
+	}
+}
+
+func TestMakeModelSkipsExistingDbtx(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	cfg := Config{ProjectName: "example.com/testapp"}
+
+	executeMakeCommand(t, cfg, "model", "user")
+
+	dbtxPath := filepath.Join(tmpDir, "internal/repository/dbtx/dbtx.go")
+	sentinel := "// sentinel: preserved on regeneration\n"
+	if err := os.WriteFile(dbtxPath, []byte(sentinel), 0o644); err != nil {
+		t.Fatalf("overwrite dbtx: %v", err)
+	}
+
+	executeMakeCommand(t, cfg, "model", "order")
+
+	if got := readFile(t, dbtxPath); got != sentinel {
+		t.Fatalf("existing dbtx.go must not be overwritten, got:\n%s", got)
 	}
 }
 
@@ -636,6 +703,21 @@ func assertGoFileParses(t *testing.T, filePath string) {
 	fset := token.NewFileSet()
 	if _, err := parser.ParseFile(fset, filePath, nil, parser.ParseComments); err != nil {
 		t.Fatalf("parse generated file %s: %v", filePath, err)
+	}
+}
+
+func assertGoFileFormatted(t *testing.T, filePath string) {
+	t.Helper()
+	src, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", filePath, err)
+	}
+	formatted, err := format.Source(src)
+	if err != nil {
+		t.Fatalf("format %s: %v", filePath, err)
+	}
+	if !bytes.Equal(src, formatted) {
+		t.Fatalf("generated file %s is not gofmt-clean", filePath)
 	}
 }
 

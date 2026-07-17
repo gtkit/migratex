@@ -203,6 +203,32 @@ if err != nil {
 
 `make model`、`make ddl`、`make ddl diff` 等代码/DDL 生成命令与迁移执行解耦，`make ddl` 只产出草稿 SQL 供人工审核；`migrate up` 始终执行版本化 SQL，不做 AutoMigrate 推断。
 
+### make model
+
+```bash
+# 生成 user 模型的 model + repository 脚手架
+myapp make model user
+```
+
+一条命令生成以下文件（均 `writeSkipIfExists`，已存在则跳过、不覆盖）：
+
+| 文件 | 内容 |
+|---|---|
+| `<ModelDir>/model.go` | `BaseID` + `BaseTimeField` 公共嵌入字段（首次生成） |
+| `<ModelDir>/doc.go` | model 包注释（首次生成） |
+| `<ModelDir>/<name>.go` | 模型结构体 + `TableName` + `<Struct>ListPaging` + 序列化方法 |
+| `<RepositoryDir>/<name>/<name>_i.go` | `Repository` + `New(db *gorm.DB)` + `mdbCtx` 事务收口 |
+| `<RepositoryDir>/<name>/<name>_util.go` | `Get` / `ExistsByID` / `Paginate` / `CreateOrUpdate` |
+| `<RepositoryDir>/dbtx/dbtx.go` | 基于 context 的事务传递与 gorm 事务管理器（首次生成） |
+
+生成的仓储遵循以下契约：
+
+- **事务收口**：`mdbCtx` 统一返回 `dbtx.DB(ctx, r.db)`——ctx 内携带事务句柄时自动参与同一事务，否则用底座连接。用 `dbtx.NewManager(db).Do(ctx, fn)` 开启事务，仓储无需改动即事务安全。
+- **查询区分「未找到」与「库故障」**：`Get` 返回 `(<Model>, found bool, err error)`，`gorm.ErrRecordNotFound` 被拦在仓储内以 `found=false, err=nil` 表达，其余库错误以 `err != nil` 上抛，不吞错。
+- **存在性判断用强类型主键**：`ExistsByID(ctx, id int64)`，不生成基于动态字段名的 `IsExist`（免于 SQL 注入且无需白名单）。
+
+`dbtx` 包的 import 路径由 `WithRepositoryDir` 推导（默认 `<module>/internal/repository/dbtx`），与其生成位置保持同源。**前提**：`Paginate` 依赖使用方项目提供 `<module>/internal/pkg/paginator`（`Pagination`/`Option`/`Paging`/`Paginate`）；该包不由 migratex 生成，缺失时生成的仓储无法编译。
+
 ### lint 规则
 
 | 规则 | 级别 | 说明 |

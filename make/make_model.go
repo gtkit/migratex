@@ -44,5 +44,8 @@ func ensureModelSupportFiles(cfg Config, model Model) error {
 	if err := createFileFromStub(modelDocFilePath(cfg), "model/doc", model, writeSkipIfExists); err != nil {
 		return err
 	}
+	if err := createFileFromStub(dbtxFilePath(cfg), "model/dbtx", model, writeSkipIfExists); err != nil {
+		return err
+	}
 	return nil
 }

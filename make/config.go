@@ -129,6 +129,10 @@ func repositoryUtilFilePath(cfg Config, model Model) string {
 	return filepath.Join(repositoryDirPath(cfg, model), model.PackageName+"_util.go")
 }
 
+func dbtxFilePath(cfg Config) string {
+	return filepath.Join(cfg.RepositoryDir, "dbtx", "dbtx.go")
+}
+
 func migrationFilePath(cfg Config, fileName string) string {
 	return filepath.Join(cfg.MigrationDir, fileName+".sql")
 }

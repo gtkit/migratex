@@ -4,9 +4,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `make model` 与 `make migration create_<table>_table` 现在会额外生成 `<RepositoryDir>/dbtx/dbtx.go` 事务支撑包（`dbtx.DB` 收口 + `Manager.Do` 事务管理器），生成的仓储默认事务安全；该文件 `writeSkipIfExists`，已存在则不覆盖
+
 ### Changed
 
+- `make model` / `make migration create_<table>_table` 生成的 repository 脚手架方法契约对齐现行规范：`Get` 改为 `(<Model>, found bool, err error)` 三元返回并把 `gorm.ErrRecordNotFound` 拦在仓储内（不再静默吞错）；动态字段 `IsExist(field, value)` 替换为强类型 `ExistsByID(ctx, id int64) (bool, error)`；移除泛化 `GetBy`/`All`；`mdbCtx` 改为经 `dbtx.DB(ctx, r.db)` 事务收口。仅影响新生成文件，既有文件受 `writeSkipIfExists` 保护不被改写
 - `make ddl`、`make ddl diff` 与 `make migration create_<table>_table --from-model` 生成的 `CREATE TABLE` 语句改为多行缩进排版（每个列/约束独占一行），结构清晰、便于审阅；仅调整排版，SQL 语义不变
+
+### Fixed
+
+- `make model` / `make migration create_*` 生成的所有 `.go` 文件现在统一经 gofmt 规范化后落盘：修复此前 `<Struct>ListPaging` 等 struct 字段/tag 列因模板无法为变长标识符预对齐而产生的非 gofmt 排版
 
 ## [0.2.0] - 2026-07-15
 

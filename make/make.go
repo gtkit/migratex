@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"go/format"
 	"path/filepath"
 	"strings"
 
@@ -50,6 +51,7 @@ type Model struct {
 	ColumnName         string
 	ModelPackageName   string
 	ModelsImportPath   string
+	DbtxImportPath     string
 }
 
 //go:embed stubs
@@ -99,6 +101,7 @@ func enrichModel(cfg Config, model Model) Model {
 	model.ProjectName = cfg.ProjectName
 	model.ModelPackageName = modelPackageName(cfg.ModelDir)
 	model.ModelsImportPath = moduleImportPath(cfg.ProjectName, cfg.ModelDir)
+	model.DbtxImportPath = moduleImportPath(cfg.ProjectName, filepath.Join(cfg.RepositoryDir, "dbtx"))
 	return model
 }
 
@@ -133,6 +136,7 @@ func createFileFromStub(filePath, stubName string, model Model, mode fileWriteMo
 	replaces["{{StructFieldName}}"] = model.StructFieldName
 	replaces["{{ModelPackageName}}"] = model.ModelPackageName
 	replaces["{{ModelsImportPath}}"] = model.ModelsImportPath
+	replaces["{{DbtxImportPath}}"] = model.DbtxImportPath
 
 	for search, replace := range replaces {
 		modelStub = strings.ReplaceAll(modelStub, search, replace)
@@ -161,6 +165,16 @@ func writeGeneratedFile(filePath string, data []byte, mode fileWriteMode) error 
 		default:
 			return errors.New("unsupported file write mode")
 		}
+	}
+
+	// 生成的 Go 代码统一经 gofmt 规范化：stub 模板无法为变长标识符预对齐
+	// struct 字段/tag 列，交由 format.Source 出稿即合规。非 .go 产物（如 .sql）不处理。
+	if filepath.Ext(filePath) == ".go" {
+		formatted, err := format.Source(data)
+		if err != nil {
+			return fmt.Errorf("format generated Go file %s: %w", filePath, err)
+		}
+		data = formatted
 	}
 
 	if err := file.CreateDirIfNotExists(filepath.Dir(filePath)); err != nil {
