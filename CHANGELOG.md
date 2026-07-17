@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **⚠ 命令行为变化**：`migrate down`、`migrate down-to`、`migrate reset` 与 `migrate refresh` 现在必须显式传入 `--force` 才会执行，避免生产环境误触发回滚或重建
+- `make tag` 现在只在干净工作区和完整发布门禁通过后创建本地中文附注标签；不再自动递增版本、创建 commit 或推送远端
+
+### Fixed
+
+- 非法迁移 Option（空目录、空项目名、非正超时、nil logger）现在会在构建命令树时明确返回参数错误，不再静默回退默认配置
+- `mark-applied` 在连接池上限为 1 时复用持锁连接读取版本表，避免等待自身连接至超时
+- 迁移 context 超时或取消后，MySQL advisory lock 的释放使用独立短超时，避免清理路径无限等待
+- 发布门禁新增 gofumpt、gosec 与 govulncheck，未格式化代码、安全扫描失败或漏洞数据库不可访问时均阻止发布
+- `make model` 生成的 model 文件不再包含无主 TODO 标记
+
+## [0.3.0] - 2026-07-17
+
 ### Added
 
 - `make model` 与 `make migration create_<table>_table` 现在会额外生成 `<RepositoryDir>/dbtx/dbtx.go` 事务支撑包（`dbtx.DB` 收口 + `Manager.Do` 事务管理器），生成的仓储默认事务安全；该文件 `writeSkipIfExists`，已存在则不覆盖
@@ -13,13 +28,18 @@
 ### Changed
 
 - `make model` / `make migration create_<table>_table` 生成的 repository 脚手架方法契约对齐现行规范：`Get` 改为 `(<Model>, found bool, err error)` 三元返回并把 `gorm.ErrRecordNotFound` 拦在仓储内（不再静默吞错）；动态字段 `IsExist(field, value)` 替换为强类型 `ExistsByID(ctx, id int64) (bool, error)`；移除泛化 `GetBy`/`All`；`mdbCtx` 改为经 `dbtx.DB(ctx, r.db)` 事务收口。仅影响新生成文件，既有文件受 `writeSkipIfExists` 保护不被改写
-- `make ddl`、`make ddl diff` 与 `make migration create_<table>_table --from-model` 生成的 `CREATE TABLE` 语句改为多行缩进排版（每个列/约束独占一行），结构清晰、便于审阅；仅调整排版，SQL 语义不变
 - **⚠ 生成物行为变化**：`make model` 生成的 model / repository 去业务耦合——移除 `<Struct>ListPaging` 结构与仓储 `Paginate` 方法（分页改由使用方按需实现，README 提供纯 `gorm` 示例），模型序列化由 `github.com/gtkit/json` 改用标准库 `encoding/json`。生成的 model / repository / dbtx 现只依赖标准库与 `gorm`，可在全新空项目直接 `go build`。既有文件受 `writeSkipIfExists` 保护不被改写；依赖旧脚手架 `Paginate`/`ListPaging` 的项目需按 README 示例自行补齐
 - `make cmd` 生成的命令脚手架不再假设包级 `rootCmd`、去掉 `init()` 自动注册，改为只导出 `Cmd<Struct>` 命令变量，由使用方在自己的 root 命令上显式 `AddCommand` 注册
 
 ### Fixed
 
 - `make model` / `make migration create_*` 生成的所有 `.go` 文件现在统一经 gofmt 规范化后落盘：修复此前 `<Struct>ListPaging` 等 struct 字段/tag 列因模板无法为变长标识符预对齐而产生的非 gofmt 排版
+
+## [0.2.1] - 2026-07-15
+
+### Changed
+
+- `make ddl`、`make ddl diff` 与 `make migration create_<table>_table --from-model` 生成的 `CREATE TABLE` 语句改为多行缩进排版（每个列/约束独占一行），结构清晰、便于审阅；仅调整排版，SQL 语义不变
 
 ## [0.2.0] - 2026-07-15
 

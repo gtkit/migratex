@@ -44,6 +44,9 @@ func TestMakeModelGeneratesReferenceLayoutByDefault(t *testing.T) {
 	}
 
 	modelContent := readFile(t, filepath.Join(tmpDir, "internal/models/user.go"))
+	if strings.Contains(modelContent, "TODO") || strings.Contains(modelContent, "FIXME") {
+		t.Fatalf("generated model must not contain unfinished markers, got:\n%s", modelContent)
+	}
 	if !strings.Contains(modelContent, "package models") {
 		t.Fatalf("generated model should use models package, got:\n%s", modelContent)
 	}
@@ -539,8 +542,10 @@ func TestMakeMigrationCreateLeavesNoOrphanOnVersionError(t *testing.T) {
 	// 目录中存在非法版本文件 → 版本校验失败，create 不得写出任何脚手架.
 	writeFileForTest(t, migrationDir, "123_bad_table.sql", "x")
 
-	cfg := Config{ProjectName: "example.com/testapp",
-		MigrationDir: migrationDir, ModelDir: modelDir, RepositoryDir: repoDir}
+	cfg := Config{
+		ProjectName:  "example.com/testapp",
+		MigrationDir: migrationDir, ModelDir: modelDir, RepositoryDir: repoDir,
+	}
 	if err := executeMakeCommandWithError(cfg, "migration", "create_orders_table"); err == nil {
 		t.Fatal("expected version validation error")
 	}

@@ -15,6 +15,7 @@ const (
 	mysqlLockNameMax = 64
 	// defaultLockWaitSeconds 是 context 无截止时间时的 GET_LOCK 等待秒数.
 	defaultLockWaitSeconds = 60
+	lockReleaseTimeout     = 5 * time.Second
 )
 
 // mysqlSessionLocker 基于 MySQL GET_LOCK/RELEASE_LOCK 实现 goose 的 lock.SessionLocker.
@@ -85,4 +86,8 @@ func lockWaitSeconds(ctx context.Context) int {
 		return 1
 	}
 	return secs
+}
+
+func newLockReleaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
 }

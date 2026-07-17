@@ -44,6 +44,7 @@ type config struct {
 	ddlModels      []any
 	providerOpener providerOpener
 	versionReader  versionReader
+	optionErr      error
 }
 
 type migrationProvider interface {
@@ -58,60 +59,78 @@ type providerOpener func(*config, bool) (migrationProvider, error)
 type versionReader func(context.Context, *config) (map[int64]time.Time, error)
 
 // Option 配置选项函数.
-// 非法输入（空字符串、非正时长）会被忽略并保留默认值.
+// 非法输入会使 NewCommands 返回 migration.ErrInvalidArgument.
 type Option func(*config)
+
+func (c *config) rejectOption(reason string) {
+	if c.optionErr == nil {
+		c.optionErr = fmt.Errorf("%w: %s", migration.ErrInvalidArgument, reason)
+	}
+}
 
 // WithProjectName 设置项目名称（module path），用于代码生成的 import 路径.
 func WithProjectName(name string) Option {
 	return func(c *config) {
-		if name != "" {
-			c.projectName = name
+		if name == "" {
+			c.rejectOption("project name must not be empty")
+			return
 		}
+		c.projectName = name
 	}
 }
 
 // WithMigrationDir 设置迁移文件目录（默认 "database/migrations"）.
 func WithMigrationDir(dir string) Option {
 	return func(c *config) {
-		if dir != "" {
-			c.migrationDir = filepath.Clean(dir)
+		if dir == "" {
+			c.rejectOption("migration directory must not be empty")
+			return
 		}
+		c.migrationDir = filepath.Clean(dir)
 	}
 }
 
 // WithModelDir 设置 model 生成目录（默认 "internal/models"）.
 func WithModelDir(dir string) Option {
 	return func(c *config) {
-		if dir != "" {
-			c.modelDir = filepath.Clean(dir)
+		if dir == "" {
+			c.rejectOption("model directory must not be empty")
+			return
 		}
+		c.modelDir = filepath.Clean(dir)
 	}
 }
 
 // WithRepositoryDir 设置 repository 生成目录（默认 "internal/repository"）.
 func WithRepositoryDir(dir string) Option {
 	return func(c *config) {
-		if dir != "" {
-			c.repositoryDir = filepath.Clean(dir)
+		if dir == "" {
+			c.rejectOption("repository directory must not be empty")
+			return
 		}
+		c.repositoryDir = filepath.Clean(dir)
 	}
 }
 
 // WithDDLDir 设置 DDL 输出目录（默认 "database/ddl"）.
 func WithDDLDir(dir string) Option {
 	return func(c *config) {
-		if dir != "" {
-			c.ddlDir = filepath.Clean(dir)
+		if dir == "" {
+			c.rejectOption("DDL directory must not be empty")
+			return
 		}
+		c.ddlDir = filepath.Clean(dir)
 	}
 }
 
 // WithCmdDir 设置 make cmd 生成目录（默认 "cmd"）.
 func WithCmdDir(dir string) Option {
 	return func(c *config) {
-		if dir != "" {
-			c.cmdDir = filepath.Clean(dir)
+		if dir == "" {
+			c.rejectOption("command directory must not be empty")
+			return
 		}
+		c.cmdDir = filepath.Clean(dir)
 	}
 }
 
@@ -119,19 +138,23 @@ func WithCmdDir(dir string) Option {
 // 超时同时决定 MySQL advisory lock 的最长等待时间.
 func WithTimeout(d time.Duration) Option {
 	return func(c *config) {
-		if d > 0 {
-			c.timeout = d
+		if d <= 0 {
+			c.rejectOption("timeout must be positive")
+			return
 		}
+		c.timeout = d
 	}
 }
 
 // WithLogger 设置结构化日志实现.
-// 传入 nil 时使用默认的 stdout 日志；生产环境推荐注入 zerolog/zap 等实现.
+// 传入 nil 会使 NewCommands 返回 migration.ErrInvalidArgument；生产环境推荐注入 zerolog/zap 等实现.
 func WithLogger(l migration.Logger) Option {
 	return func(c *config) {
-		if l != nil {
-			c.logger = l
+		if l == nil {
+			c.rejectOption("logger must not be nil")
+			return
 		}
+		c.logger = l
 	}
 }
 
@@ -159,7 +182,7 @@ func defaultConfig() *config {
 }
 
 // NewCommands 构建迁移与代码生成命令树.
-// db 为 nil 时返回 migration.ErrInvalidArgument；opts 中的 nil Option 被忽略；
+// db 为 nil 或 Option 输入非法时返回 migration.ErrInvalidArgument；opts 中的 nil Option 被忽略；
 // 迁移执行引擎当前仅支持 MySQL，其他方言返回 migration.ErrUnsupportedDatabase.
 // 每次调用返回独立的命令树，同一进程内多次调用互不影响.
 //
@@ -183,6 +206,9 @@ func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 			continue
 		}
 		opt(cfg)
+		if cfg.optionErr != nil {
+			return nil, cfg.optionErr
+		}
 	}
 
 	return &Commands{
@@ -223,31 +249,34 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 
 	down := &cobra.Command{
 		Use:   "down",
-		Short: "Roll back applied migrations (default the most recent one; --step rolls back at most N)",
+		Short: "Roll back applied migrations (requires --force; default the most recent one; --step rolls back at most N)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runDown(cmd, cfg)
 		},
 	}
 	down.Flags().Int("step", 1, "Roll back at most N applied migrations (must be >= 1); fewer applied is not an error")
+	down.Flags().Bool("force", false, "Required to roll back migrations; without it down refuses to run")
 
 	downTo := &cobra.Command{
 		Use:   "down-to <version>",
-		Short: "Roll back migrations down to (but not including) the given version",
+		Short: "Roll back migrations down to (but not including) the given version (requires --force)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDownTo(cmd, cfg, args[0])
 		},
 	}
+	downTo.Flags().Bool("force", false, "Required to roll back migrations; without it down-to refuses to run")
 
 	reset := &cobra.Command{
 		Use:   "reset",
-		Short: "Roll back all applied migrations",
+		Short: "Roll back all applied migrations (requires --force)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runReset(cmd, cfg)
 		},
 	}
+	reset.Flags().Bool("force", false, "Required to roll back all migrations; without it reset refuses to run")
 
 	status := &cobra.Command{
 		Use:   "status",
@@ -279,12 +308,13 @@ func newMigrateCommand(cfg *config) *cobra.Command {
 
 	refresh := &cobra.Command{
 		Use:   "refresh",
-		Short: "Roll back all migrations then re-apply them in one lock (runs every Down; may drop columns/tables and data)",
+		Short: "Roll back all migrations then re-apply them in one lock (requires --force; runs every Down; may drop columns/tables and data)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runRefresh(cmd, cfg)
 		},
 	}
+	refresh.Flags().Bool("force", false, "Required to rebuild migrations; without it refresh refuses to run")
 
 	markApplied := &cobra.Command{
 		Use:   "mark-applied",
@@ -367,6 +397,9 @@ func runDown(cmd *cobra.Command, cfg *config) error {
 	if step < 1 {
 		return fmt.Errorf("%w: --step must be a positive integer, got %d", migration.ErrInvalidArgument, step)
 	}
+	if err := requireForce(cmd, "down"); err != nil {
+		return err
+	}
 
 	ctx, cancel := newContext(cfg)
 	defer cancel()
@@ -447,6 +480,9 @@ func runDownTo(cmd *cobra.Command, cfg *config, rawVersion string) error {
 	if err != nil || version < 0 {
 		return fmt.Errorf("%w: version must be a non-negative integer, got %q", migration.ErrInvalidArgument, rawVersion)
 	}
+	if err := requireForce(cmd, "down-to"); err != nil {
+		return err
+	}
 
 	ctx, cancel := newContext(cfg)
 	defer cancel()
@@ -474,6 +510,10 @@ func runDownTo(cmd *cobra.Command, cfg *config, rawVersion string) error {
 }
 
 func runReset(cmd *cobra.Command, cfg *config) error {
+	if err := requireForce(cmd, "reset"); err != nil {
+		return err
+	}
+
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
@@ -705,7 +745,9 @@ func runFresh(cmd *cobra.Command, cfg *config) (retErr error) {
 	}
 	// ctx 超时/取消后仍须释放锁，与 goose Provider 的清理语义一致.
 	defer func() {
-		if unlockErr := locker.SessionUnlock(context.WithoutCancel(ctx), conn); unlockErr != nil && retErr == nil {
+		unlockCtx, cancel := newLockReleaseContext(ctx)
+		defer cancel()
+		if unlockErr := locker.SessionUnlock(unlockCtx, conn); unlockErr != nil && retErr == nil {
 			retErr = unlockErr
 		}
 	}()
@@ -734,6 +776,10 @@ func runFresh(cmd *cobra.Command, cfg *config) (retErr error) {
 }
 
 func runRefresh(cmd *cobra.Command, cfg *config) error {
+	if err := requireForce(cmd, "refresh"); err != nil {
+		return err
+	}
+
 	ctx, cancel := newContext(cfg)
 	defer cancel()
 
@@ -821,7 +867,7 @@ func runMarkApplied(cmd *cobra.Command, cfg *config) error {
 		if err := ensureVersionTable(ctx, conn); err != nil {
 			return err
 		}
-		applied, err := cfg.versionReader(ctx, cfg)
+		applied, err := appliedVersionsOnConn(ctx, conn)
 		if err != nil {
 			return err
 		}
@@ -875,16 +921,7 @@ func versionsToMark(sources []*goose.Source, applied map[int64]time.Time, toVers
 // 不写入 goose 的 version 0 哨兵行：该行仅在 TableExists 探测不受支持时作为存在性回退，
 // 而 MySQL 方言支持 TableExists，goose 永不读它；migratex 的版本读取亦恒过滤 version_id > 0.
 func ensureVersionTable(ctx context.Context, conn *sql.Conn) error {
-	createSQL := fmt.Sprintf(
-		"CREATE TABLE IF NOT EXISTS `%s` ("+
-			"id bigint(20) unsigned NOT NULL AUTO_INCREMENT, "+
-			"version_id bigint NOT NULL, "+
-			"is_applied boolean NOT NULL, "+
-			"tstamp timestamp NULL default now(), "+
-			"PRIMARY KEY(id))",
-		goose.DefaultTablename,
-	)
-	if _, err := conn.ExecContext(ctx, createSQL); err != nil {
+	if _, err := conn.ExecContext(ctx, ensureGooseVersionTableSQL); err != nil {
 		return fmt.Errorf("ensure version table: %w", err)
 	}
 	return nil
@@ -893,12 +930,6 @@ func ensureVersionTable(ctx context.Context, conn *sql.Conn) error {
 // insertAppliedVersions 在持锁连接上以单个事务幂等写入 is_applied 记录，全成或全败——
 // 任一条失败则整体回滚，不留部分 baseline. 已存在的 version_id 由 NOT EXISTS 跳过.
 func insertAppliedVersions(ctx context.Context, conn *sql.Conn, versions []int64) (retErr error) {
-	insertSQL := fmt.Sprintf(
-		"INSERT INTO `%s` (version_id, is_applied) SELECT ?, TRUE FROM DUAL "+
-			"WHERE NOT EXISTS (SELECT 1 FROM `%s` WHERE version_id = ?)",
-		goose.DefaultTablename, goose.DefaultTablename,
-	)
-
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin mark-applied transaction: %w", err)
@@ -912,7 +943,7 @@ func insertAppliedVersions(ctx context.Context, conn *sql.Conn, versions []int64
 	}()
 
 	for _, v := range versions {
-		if _, err := tx.ExecContext(ctx, insertSQL, v, v); err != nil {
+		if _, err := tx.ExecContext(ctx, insertAppliedVersionSQL, v, v); err != nil {
 			return fmt.Errorf("mark version %d applied: %w", v, err)
 		}
 	}
@@ -922,8 +953,48 @@ func insertAppliedVersions(ctx context.Context, conn *sql.Conn, versions []int64
 	return nil
 }
 
+const (
+	gooseVersionTableName = goose.DefaultTablename
+
+	ensureGooseVersionTableSQL = "CREATE TABLE IF NOT EXISTS `" + gooseVersionTableName + "` (" +
+		"id bigint(20) unsigned NOT NULL AUTO_INCREMENT, " +
+		"version_id bigint NOT NULL, " +
+		"is_applied boolean NOT NULL, " +
+		"tstamp timestamp NULL default now(), " +
+		"PRIMARY KEY(id))"
+	readAppliedVersionsSQL  = "SELECT version_id, tstamp FROM `" + gooseVersionTableName + "` WHERE version_id > 0 ORDER BY version_id"
+	insertAppliedVersionSQL = "INSERT INTO `" + gooseVersionTableName + "` (version_id, is_applied) SELECT ?, TRUE FROM DUAL " +
+		"WHERE NOT EXISTS (SELECT 1 FROM `" + gooseVersionTableName + "` WHERE version_id = ?)"
+)
+
+func appliedVersionsOnConn(ctx context.Context, conn *sql.Conn) (applied map[int64]time.Time, retErr error) {
+	rows, err := conn.QueryContext(ctx, readAppliedVersionsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("read version table: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close version rows: %w", closeErr)
+		}
+	}()
+
+	applied = map[int64]time.Time{}
+	for rows.Next() {
+		var versionID int64
+		var appliedAt sql.NullTime
+		if err := rows.Scan(&versionID, &appliedAt); err != nil {
+			return nil, fmt.Errorf("scan version row: %w", err)
+		}
+		applied[versionID] = appliedAt.Time
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate version rows: %w", err)
+	}
+	return applied, nil
+}
+
 // withMigrationLock 获取写类命令共享的 MySQL advisory lock，在持锁连接上运行 fn，
-// 并保证释放锁与归还连接；ctx 被取消后仍用脱离 ctx 释放锁，与 goose 清理语义一致.
+// 并保证释放锁与归还连接；ctx 被取消后仍用有界清理 context 释放锁.
 func withMigrationLock(ctx context.Context, cfg *config, fn func(lockConn *sql.Conn) error) (retErr error) {
 	sqlDB, err := cfg.db.DB()
 	if err != nil {
@@ -944,12 +1015,29 @@ func withMigrationLock(ctx context.Context, cfg *config, fn func(lockConn *sql.C
 		return err
 	}
 	defer func() {
-		if unlockErr := locker.SessionUnlock(context.WithoutCancel(ctx), conn); unlockErr != nil && retErr == nil {
+		unlockCtx, cancel := newLockReleaseContext(ctx)
+		defer cancel()
+		if unlockErr := locker.SessionUnlock(unlockCtx, conn); unlockErr != nil && retErr == nil {
 			retErr = unlockErr
 		}
 	}()
 
 	return fn(conn)
+}
+
+func requireForce(cmd *cobra.Command, operation string) error {
+	force, err := cmd.Flags().GetBool("force")
+	if err != nil {
+		return err
+	}
+	if !force {
+		return fmt.Errorf(
+			"%w: %s can roll back schema or data; re-run with --force to confirm",
+			migration.ErrInvalidArgument,
+			operation,
+		)
+	}
+	return nil
 }
 
 func runLint(cmd *cobra.Command, cfg *config) error {

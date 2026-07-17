@@ -27,7 +27,7 @@ migratex 不自研迁移执行引擎——读取、排序、执行 up/down、版
 - Go `1.26`；迁移执行仅支持 MySQL。
 - 调用方自行维护 GORM 的连接池和凭据；迁移库不读取或写入 `.env` 文件。
 - MySQL DSN 必须包含 `parseTime=true`。迁移账户至少需要迁移目标库的建表、改表、建/删索引及读写 `goose_db_version` 的权限。
-- 在生产环境中，应用进程使用的连接池 `MaxOpenConns` 不得设为 `1`；`migrate fresh --force` 与 `migrate refresh` 需要一条连接持有迁移锁，并使用另一条连接删表/回滚和重建。
+- 在生产环境中，应用进程使用的连接池 `MaxOpenConns` 不得设为 `1`；`migrate fresh --force` 与 `migrate refresh --force` 需要一条连接持有迁移锁，并使用另一条连接删表/回滚和重建。
 
 ## 安装与目录
 
@@ -142,10 +142,10 @@ ALTER TABLE `users` DROP COLUMN `email`;
 | 命令 | 作用 |
 |---|---|
 | `migrate up` | 执行所有 pending 迁移 |
-| `migrate down [--step=N]` | 回滚已应用迁移，默认最新一条；`--step=N` 最多回滚 N 条，已应用不足 N 条时回滚全部并成功，输出实际数量；`N` 必须为正整数 |
-| `migrate down-to <version>` | 回滚到指定版本（不含该版本） |
-| `migrate reset` | 回滚全部迁移 |
-| `migrate refresh` | 单锁内先回滚全部（走各迁移 Down）再重跑全部 Up；⚠ 会执行所有 Down，可能删除字段、表与数据，**不作为常规生产发布命令**；不删版本表（区别于 fresh），无需 `--force`；需要连接池至少 2 条连接 |
+| `migrate down --force [--step=N]` | 回滚已应用迁移，默认最新一条；`--step=N` 最多回滚 N 条，已应用不足 N 条时回滚全部并成功，输出实际数量；`N` 必须为正整数；必须带 `--force` |
+| `migrate down-to <version> --force` | 回滚到指定版本（不含该版本）；必须带 `--force` |
+| `migrate reset --force` | 回滚全部迁移；必须带 `--force` |
+| `migrate refresh --force` | 单锁内先回滚全部（走各迁移 Down）再重跑全部 Up；⚠ 会执行所有 Down，可能删除字段、表与数据，**不作为常规生产发布命令**；不删版本表（区别于 fresh）；必须带 `--force`；需要连接池至少 2 条连接 |
 | `migrate mark-applied [--to <version>] --force` | 把 pending 版本写入版本表标记为已应用，**不执行任何迁移 SQL**，用于 baseline 已存在等价 schema 的存量库；`--to` 只标记不超过该版本的 pending；必须带 `--force`，执行前打印将标记的版本清单 |
 | `migrate status` | 当前版本 + 每个迁移的 Applied/Pending 与执行时间 + 孤儿版本检测；只读，不加锁、不创建版本表 |
 | `migrate pretend` | 打印 pending 迁移文件及其 Up SQL；只读，不执行任何语句（不是数据库执行计划） |
@@ -154,7 +154,7 @@ ALTER TABLE `users` DROP COLUMN `email`;
 
 写类命令（up/down/down-to/reset/refresh/mark-applied/fresh）在触碰数据库前会对迁移目录强制执行与 `migrate lint` 相同的静态检查，存在 error 级问题（如 `empty_up`/`empty_down` 半成品）时直接拒绝执行——goose 对空 Up/Down 迁移会静默"成功"并写/删版本记录，强制 lint 是防止版本状态漂移的执行前防线。
 
-`refresh` 与 `fresh` 的区别：`fresh` 直接 DROP 当前库全部基表后重放全部迁移（无视 Down 脚本，用于测试库/灾备重建）；`refresh` 只通过各迁移的 Down 段回滚再重跑（信任 Down、保留迁移历史路径）。两者都会毁数据，`fresh` 因直接删表风险更高而强制 `--force`，`refresh` 与 `reset` 一致不带 `--force`。
+`refresh` 与 `fresh` 的区别：`fresh` 直接 DROP 当前库全部基表后重放全部迁移（无视 Down 脚本，用于测试库/灾备重建）；`refresh` 只通过各迁移的 Down 段回滚再重跑（信任 Down、保留迁移历史路径）。两者都会毁数据；`fresh`、`refresh` 与 `reset` 均强制 `--force`，其中 `fresh` 因直接删表风险更高，只应用于本地或隔离测试库。
 
 `mark-applied` 只写 goose 版本表、不跑迁移 SQL：仅当数据库结构**已等价于**这些迁移的净效果时才可使用（如从其他工具迁移过来、或手工建好了历史表）。它不比对实际表结构是否真的匹配——标错会让 `up` 跳过真实建表、造成 schema 漂移，故强制 `--force`。典型流程：库已对应到历史某版本时用 `--to <version>` 标记到该点，其后的新迁移仍由 `migrate up` 正常执行。
 
@@ -313,7 +313,7 @@ MySQL `GET_LOCK` 会保护并发写类命令，但锁只解决“同一批迁移
 
 ### 回滚与故障恢复
 
-- 已确认 Down SQL 可逆且业务兼容时，可执行 `shop migrate down` 或 `shop migrate down-to <version>`；生产事故优先评估前向修复，避免回滚导致数据丢失。
+- 已确认 Down SQL 可逆且业务兼容时，可执行 `shop migrate down --force` 或 `shop migrate down-to <version> --force`；生产事故优先评估前向修复，避免回滚导致数据丢失。
 - 若 MySQL DDL 的某条语句失败，先停止自动重试，执行 `shop migrate status` 并人工核对真实 schema；手工回滚或补齐已生效的部分后，再运行 `shop migrate up`。
 - 若 status 报告 orphan version，说明版本表记录与源文件不一致；禁止删除版本行或伪造 SQL 文件，必须先核对每个环境的 schema 和发布记录。
 - `reset` 会回滚全部迁移，仅适用于可丢弃数据的开发/测试库；生产恢复不使用该命令作为常规手段。
@@ -362,6 +362,8 @@ goose 没有 dirty 锁死状态：迁移失败即停，**失败的迁移不会�
 
 错误判定：所有失败路径返回包装 sentinel 的 error，可用 `errors.Is` 判定 `migration.ErrInvalidArgument`、`migration.ErrUnsupportedDatabase`、`migration.ErrLintFailed`。
 
+除不传 Option 与 nil Option 外，Option 的非法输入（空项目/目录、非正超时、nil logger）会使 `NewCommands` 返回 `migration.ErrInvalidArgument`，不会静默回退默认配置。
+
 ## 测试
 
 本仓库的完整发布检查：
@@ -370,7 +372,7 @@ goose 没有 dirty 锁死状态：迁移失败即停，**失败的迁移不会�
 make verify-release
 ```
 
-该命令运行 `vet`、`golangci-lint`、竞态测试、基准、覆盖率和 CHANGELOG 校验；总覆盖率默认必须达到 80%，CI 可通过 `COVERAGE_MIN=85 make verify-release` 提高阈值。`make tag` 会先拒绝脏工作区和已存在版本标签，再运行相同发布检查，成功后仅创建本地附注标签，不会推送远端。
+该命令运行 `vet`、`golangci-lint`、`gofumpt`、`gosec`、`govulncheck`、竞态测试、基准、覆盖率和 CHANGELOG 校验；总覆盖率默认必须达到 80%，CI 可通过 `COVERAGE_MIN=85 make verify-release` 提高阈值。`make tag` 会先拒绝脏工作区和已存在版本标签，再运行相同发布检查，成功后仅创建本地中文附注标签，不会修改版本、创建 commit 或推送远端。
 
 单元测试直接 `go test ./...`。迁移执行的集成测试需要真实 MySQL，通过环境变量显式开启：
 

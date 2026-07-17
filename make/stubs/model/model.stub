@@ -9,7 +9,7 @@ import (
 type {{StructName}} struct {
 	BaseID
 
-	// TODO: define business fields.
+	// 在此添加业务字段。
 
 	BaseTimeField
 }

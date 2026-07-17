@@ -144,15 +144,15 @@ func resolveModulePath(startDir string) (string, error) {
 
 	for {
 		goModPath := filepath.Join(dir, "go.mod")
-		data, readErr := os.ReadFile(goModPath)
+		data, found, readErr := readGoMod(dir)
 		switch {
-		case readErr == nil:
+		case readErr != nil:
+			return "", fmt.Errorf("%w: read %s: %v", migration.ErrInvalidArgument, goModPath, readErr)
+		case found:
 			if modPath := parseModuleDirective(data); modPath != "" {
 				return modPath, nil
 			}
 			return "", fmt.Errorf("%w: %s has no module directive", migration.ErrInvalidArgument, goModPath)
-		case !errors.Is(readErr, os.ErrNotExist):
-			return "", fmt.Errorf("%w: read %s: %v", migration.ErrInvalidArgument, goModPath, readErr)
 		}
 
 		parent := filepath.Dir(dir)
@@ -160,6 +160,28 @@ func resolveModulePath(startDir string) (string, error) {
 			return "", fmt.Errorf("%w: no go.mod found from %q upward", migration.ErrInvalidArgument, startDir)
 		}
 		dir = parent
+	}
+}
+
+func readGoMod(dir string) (data []byte, found bool, retErr error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+
+	data, err = root.ReadFile("go.mod")
+	switch {
+	case err == nil:
+		return data, true, nil
+	case errors.Is(err, os.ErrNotExist):
+		return nil, false, nil
+	default:
+		return nil, false, err
 	}
 }
 

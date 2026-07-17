@@ -108,7 +108,7 @@ func TestIntegrationUpStatusDownResetFlow(t *testing.T) {
 		t.Fatalf("status should show 2 applied migrations, got:\n%s", out)
 	}
 
-	if _, err := executeCommand(cmds.Migrate, "down"); err != nil {
+	if _, err := executeCommand(cmds.Migrate, "down", "--force"); err != nil {
 		t.Fatalf("down: %v", err)
 	}
 	if db.Migrator().HasColumn("users", "email") {
@@ -118,7 +118,7 @@ func TestIntegrationUpStatusDownResetFlow(t *testing.T) {
 		t.Fatal("down must not roll back earlier migrations")
 	}
 
-	if _, err := executeCommand(cmds.Migrate, "reset"); err != nil {
+	if _, err := executeCommand(cmds.Migrate, "reset", "--force"); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
 	if db.Migrator().HasTable("users") {
@@ -136,7 +136,7 @@ func TestIntegrationDownToVersion(t *testing.T) {
 	if _, err := executeCommand(cmds.Migrate, "up"); err != nil {
 		t.Fatalf("up: %v", err)
 	}
-	if _, err := executeCommand(cmds.Migrate, "down-to", "20260713000100"); err != nil {
+	if _, err := executeCommand(cmds.Migrate, "down-to", "--force", "20260713000100"); err != nil {
 		t.Fatalf("down-to: %v", err)
 	}
 	if db.Migrator().HasColumn("users", "email") {
@@ -518,7 +518,7 @@ func TestIntegrationDownStep(t *testing.T) {
 	}
 
 	// step 超过已应用数：回滚全部两条并成功返回实际数量.
-	out, err := executeCommand(cmds.Migrate, "down", "--step", "5")
+	out, err := executeCommand(cmds.Migrate, "down", "--force", "--step", "5")
 	if err != nil {
 		t.Fatalf("down --step=5: %v", err)
 	}
@@ -544,8 +544,8 @@ func TestIntegrationRefresh(t *testing.T) {
 		t.Fatalf("seed row: %v", err)
 	}
 
-	// refresh 无需 --force：单锁内全部 Down 再全部 Up.
-	out, err := executeCommand(cmds.Migrate, "refresh")
+	// refresh 需要 --force：单锁内全部 Down 再全部 Up.
+	out, err := executeCommand(cmds.Migrate, "refresh", "--force")
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
@@ -613,6 +613,35 @@ func TestIntegrationMarkAppliedBaseline(t *testing.T) {
 	}
 }
 
+func TestIntegrationMarkAppliedWithSingleConnection(t *testing.T) {
+	db := openMySQLForIntegration(t)
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
+
+	dir := t.TempDir()
+	writeIntegrationMigration(t, dir, "20260713000100_create_users_table.sql", integrationCreateUsers)
+	cmds := newIntegrationCommands(t, db, dir)
+
+	if _, err := executeCommand(cmds.Migrate, "mark-applied", "--force"); err != nil {
+		t.Fatalf("mark-applied with one connection: %v", err)
+	}
+	if db.Migrator().HasTable("users") {
+		t.Fatal("mark-applied must not execute migration SQL")
+	}
+
+	var count int64
+	if err := db.Table("goose_db_version").Where("version_id = ?", 20260713000100).Count(&count).Error; err != nil {
+		t.Fatalf("count marked version: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected one marked version, got %d", count)
+	}
+}
+
 func TestIntegrationDownStepPartial(t *testing.T) {
 	db := openMySQLForIntegration(t)
 	dir := t.TempDir()
@@ -627,7 +656,7 @@ func TestIntegrationDownStepPartial(t *testing.T) {
 	}
 
 	// 已应用 3 条，--step=2 只回滚最新 2 条（status、email），create_users 保留.
-	out, err := executeCommand(cmds.Migrate, "down", "--step", "2")
+	out, err := executeCommand(cmds.Migrate, "down", "--force", "--step", "2")
 	if err != nil {
 		t.Fatalf("down --step=2: %v", err)
 	}
@@ -665,7 +694,7 @@ func TestIntegrationDownStepWaitsForMigrationLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new commands: %v", err)
 	}
-	if _, err := executeCommand(shortCmds.Migrate, "down", "--step", "3"); err == nil {
+	if _, err := executeCommand(shortCmds.Migrate, "down", "--force", "--step", "3"); err == nil {
 		t.Fatal("down --step must fail while another session holds the migration lock")
 	}
 	if !db.Migrator().HasColumn("users", "email") {
@@ -734,7 +763,7 @@ func TestIntegrationGeneratedMigrationRunsEndToEnd(t *testing.T) {
 	if !db.Migrator().HasTable("orders") || !db.Migrator().HasColumn("orders", "pay_mch_id") {
 		t.Fatal("generated migrations should create orders table with pay_mch_id")
 	}
-	if _, err := executeCommand(cmds.Migrate, "reset"); err != nil {
+	if _, err := executeCommand(cmds.Migrate, "reset", "--force"); err != nil {
 		t.Fatalf("reset generated migrations: %v", err)
 	}
 	if db.Migrator().HasTable("orders") {

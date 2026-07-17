@@ -60,6 +60,29 @@ func TestLockWaitSeconds(t *testing.T) {
 	}
 }
 
+func TestNewLockReleaseContextKeepsValuesAndHasDeadline(t *testing.T) {
+	type contextKey struct{}
+	parent, cancelParent := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "value"))
+	cancelParent()
+
+	releaseCtx, cancelRelease := newLockReleaseContext(parent)
+	defer cancelRelease()
+	if releaseCtx.Err() != nil {
+		t.Fatalf("release context must ignore parent cancellation, got %v", releaseCtx.Err())
+	}
+	if got := releaseCtx.Value(contextKey{}); got != "value" {
+		t.Fatalf("release context must keep parent values, got %v", got)
+	}
+	deadline, ok := releaseCtx.Deadline()
+	if !ok {
+		t.Fatal("release context must have a deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 || remaining > lockReleaseTimeout {
+		t.Fatalf("unexpected release deadline remaining: %s", remaining)
+	}
+}
+
 // sqliteConnForTest 返回一个不支持 GET_LOCK 的连接，用于覆盖锁的错误路径.
 func sqliteConnForTest(t *testing.T) *sql.Conn {
 	t.Helper()

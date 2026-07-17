@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -223,6 +224,27 @@ func TestFreshRefusesWithoutForce(t *testing.T) {
 	}
 }
 
+func TestDestructiveCommandsRefuseWithoutForce(t *testing.T) {
+	tests := [][]string{
+		{"down"},
+		{"down-to", "0"},
+		{"reset"},
+		{"refresh"},
+	}
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cmds := newFakeCommands(t, WithMigrationDir(t.TempDir()))
+			_, err := executeCommand(cmds.Migrate, args...)
+			if !errors.Is(err, migration.ErrInvalidArgument) {
+				t.Fatalf("expected ErrInvalidArgument, got %v", err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "--force") {
+				t.Fatalf("refusal should mention --force, got %v", err)
+			}
+		})
+	}
+}
+
 func TestDownToRejectsInvalidVersion(t *testing.T) {
 	cmds := newFakeCommands(t, WithMigrationDir(t.TempDir()))
 
@@ -263,11 +285,11 @@ func TestWriteCommandsRefuseLintErrors(t *testing.T) {
 	cmds := newFakeCommands(t, WithMigrationDir(dir))
 	for _, args := range [][]string{
 		{"up"},
-		{"down"},
-		{"down", "--step", "3"},
-		{"down-to", "0"},
-		{"reset"},
-		{"refresh"},
+		{"down", "--force"},
+		{"down", "--force", "--step", "3"},
+		{"down-to", "--force", "0"},
+		{"reset", "--force"},
+		{"refresh", "--force"},
 		{"mark-applied", "--force"},
 		{"fresh", "--force"},
 	} {
@@ -334,13 +356,13 @@ func TestUpSectionExtractsSQL(t *testing.T) {
 	}
 }
 
-func TestVersionMatchesPreReleaseState(t *testing.T) {
-	if Version != "v0.2.0" {
-		t.Fatalf("expected pre-release version v0.2.0, got %s", Version)
+func TestVersionIsValidTag(t *testing.T) {
+	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(Version) {
+		t.Fatalf("Version must be a valid vMAJOR.MINOR.PATCH tag, got %q", Version)
 	}
 }
 
-func TestOptionsApplyOnlyValidValues(t *testing.T) {
+func TestOptionsApplyValidValues(t *testing.T) {
 	cfg := defaultConfig()
 	logger := &migration.NopLogger{}
 	models := []any{struct{ ID int64 }{}, struct{ Name string }{}}
@@ -360,17 +382,32 @@ func TestOptionsApplyOnlyValidValues(t *testing.T) {
 	if cfg.timeout != time.Second || cfg.logger != logger || len(cfg.ddlModels) != len(models) {
 		t.Fatalf("options did not apply timeout/logger/models: %+v", cfg)
 	}
+}
 
-	before := *cfg
-	WithProjectName("")(cfg)
-	WithMigrationDir("")(cfg)
-	WithModelDir("")(cfg)
-	WithRepositoryDir("")(cfg)
-	WithDDLDir("")(cfg)
-	WithTimeout(0)(cfg)
-	WithLogger(nil)(cfg)
-	if cfg.projectName != before.projectName || cfg.migrationDir != before.migrationDir || cfg.modelDir != before.modelDir || cfg.repositoryDir != before.repositoryDir || cfg.ddlDir != before.ddlDir || cfg.timeout != before.timeout || cfg.logger != before.logger {
-		t.Fatalf("invalid options must preserve current values: %+v", cfg)
+func TestNewCommandsRejectsInvalidOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  Option
+	}{
+		{name: "empty project name", opt: WithProjectName("")},
+		{name: "empty migration directory", opt: WithMigrationDir("")},
+		{name: "empty model directory", opt: WithModelDir("")},
+		{name: "empty repository directory", opt: WithRepositoryDir("")},
+		{name: "empty DDL directory", opt: WithDDLDir("")},
+		{name: "empty command directory", opt: WithCmdDir("")},
+		{name: "non-positive timeout", opt: WithTimeout(0)},
+		{name: "nil logger", opt: WithLogger(nil)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmds, err := NewCommands(openFakeMySQLForTest(t), tt.opt)
+			if cmds != nil {
+				t.Fatalf("expected nil commands, got %+v", cmds)
+			}
+			if !errors.Is(err, migration.ErrInvalidArgument) {
+				t.Fatalf("expected ErrInvalidArgument, got %v", err)
+			}
+		})
 	}
 }
 
@@ -444,7 +481,7 @@ func TestRunDown(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := executeConfigCommand(newTestConfig(t, dir, tt.provider, nil), "down")
+			out, err := executeConfigCommand(newTestConfig(t, dir, tt.provider, nil), "down", "--force")
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
@@ -526,7 +563,7 @@ func TestRunDownStep(t *testing.T) {
 		sqlDB.SetMaxOpenConns(1)
 		t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
 
-		_, err = executeConfigCommand(cfg, "down", "--step", "3")
+		_, err = executeConfigCommand(cfg, "down", "--force", "--step", "3")
 		if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
 			t.Fatalf("expected multi-step connection refusal, got %v", err)
 		}
@@ -602,7 +639,7 @@ func TestRunRefreshRejectsSingleConnectionPool(t *testing.T) {
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
 
-	_, err = executeConfigCommand(cfg, "refresh")
+	_, err = executeConfigCommand(cfg, "refresh", "--force")
 	if !errors.Is(err, migration.ErrInvalidArgument) || !strings.Contains(err.Error(), "at least 2 connections") {
 		t.Fatalf("expected single-connection refusal, got %v", err)
 	}
@@ -614,14 +651,14 @@ func TestRunDownToAndReset(t *testing.T) {
 
 	t.Run("down to applies rollbacks", func(t *testing.T) {
 		provider := &fakeProvider{downToResults: []*goose.MigrationResult{migrationResult(path, "down")}}
-		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "20260714000000")
+		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "--force", "20260714000000")
 		if err != nil || !strings.Contains(out, "Rolled back 1 migration(s).") {
 			t.Fatalf("unexpected down-to result: err=%v output=%q", err, out)
 		}
 	})
 
 	t.Run("down to has nothing to roll back", func(t *testing.T) {
-		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "down-to", "0")
+		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "down-to", "--force", "0")
 		if err != nil || !strings.Contains(out, "Nothing to roll back.") {
 			t.Fatalf("unexpected down-to empty result: err=%v output=%q", err, out)
 		}
@@ -629,7 +666,7 @@ func TestRunDownToAndReset(t *testing.T) {
 
 	t.Run("down to wraps provider failure", func(t *testing.T) {
 		provider := &fakeProvider{downToErr: errors.New("rollback failed")}
-		_, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "0")
+		_, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "down-to", "--force", "0")
 		if err == nil || !strings.Contains(err.Error(), "migrate down-to 0: rollback failed") {
 			t.Fatalf("unexpected down-to error: %v", err)
 		}
@@ -637,14 +674,14 @@ func TestRunDownToAndReset(t *testing.T) {
 
 	t.Run("reset applies rollbacks", func(t *testing.T) {
 		provider := &fakeProvider{downToResults: []*goose.MigrationResult{migrationResult(path, "down")}}
-		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "reset")
+		out, err := executeConfigCommand(newTestConfig(t, dir, provider, nil), "reset", "--force")
 		if err != nil || !strings.Contains(out, "Reset completed (1 rolled back).") {
 			t.Fatalf("unexpected reset result: err=%v output=%q", err, out)
 		}
 	})
 
 	t.Run("reset has nothing to roll back", func(t *testing.T) {
-		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "reset")
+		out, err := executeConfigCommand(newTestConfig(t, dir, &fakeProvider{}, nil), "reset", "--force")
 		if err != nil || !strings.Contains(out, "Nothing to roll back.") {
 			t.Fatalf("unexpected reset empty result: err=%v output=%q", err, out)
 		}
@@ -741,7 +778,7 @@ func TestProviderAndVersionReaderFailuresAreWrapped(t *testing.T) {
 		return nil, errors.New("provider unavailable")
 	}
 
-	for _, args := range [][]string{{"up"}, {"down"}, {"down-to", "0"}, {"reset"}, {"status"}, {"pretend"}} {
+	for _, args := range [][]string{{"up"}, {"down", "--force"}, {"down-to", "--force", "0"}, {"reset", "--force"}, {"status"}, {"pretend"}} {
 		if _, err := executeConfigCommand(cfg, args...); err == nil || !strings.Contains(err.Error(), "provider unavailable") {
 			t.Fatalf("%v: expected provider error, got %v", args, err)
 		}
