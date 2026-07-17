@@ -51,6 +51,14 @@ func runMakeMigration(cmd *cobra.Command, args []string, base Config) error {
 		return fmt.Errorf("--from-model is only valid for create_*_table migrations")
 	}
 
+	// create_*（非 --from-model）会生成含导入路径的 model/repository 脚手架，落盘前先校验
+	// module path；其余动作（add/drop/update、create --from-model）只产出 SQL，无此依赖.
+	if action == "create" && !fromModel {
+		if err := requireModulePath(cfg); err != nil {
+			return err
+		}
+	}
+
 	addOpts, err := parseAddColumnFlags(cmd, action)
 	if err != nil {
 		return err

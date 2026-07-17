@@ -17,6 +17,9 @@ func newModelCommand(base Config) *cobra.Command {
 
 func runMakeModel(cmd *cobra.Command, args []string, base Config) error {
 	cfg := resolveConfig(cmd, base)
+	if err := requireModulePath(cfg); err != nil {
+		return err
+	}
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, "", args[0], ""))
 	return generateModelScaffold(cfg, model)
 }

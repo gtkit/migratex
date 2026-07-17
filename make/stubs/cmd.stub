@@ -7,6 +7,8 @@ import (
     "github.com/spf13/cobra"
 )
 
+// Cmd{{StructName}} 是本命令的导出入口。
+// 请在你的 root 命令上显式调用 AddCommand(cmd.Cmd{{StructName}}) 完成注册。
 var Cmd{{StructName}} = &cobra.Command{
     Use:   "{{PackageName}}",
     Short: "HERE PUTS THE COMMAND DESCRIPTION",
@@ -21,8 +23,4 @@ func run{{StructName}}(cmd *cobra.Command, args []string) {
     console.Warning("Use English for better terminal compatibility")
     console.Exit("exit will print a message and terminate the program")
     console.ExitIf(errors.New("prints and exits when err != nil"))
-}
-
-func init() {
-	rootCmd.AddCommand(Cmd{{StructName}})
 }

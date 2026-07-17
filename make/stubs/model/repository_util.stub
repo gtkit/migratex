@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"{{ModelsImportPath}}"
-	"{{ProjectName}}/internal/pkg/paginator"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -36,26 +35,6 @@ func (r *Repository) ExistsByID(ctx context.Context, id int64) (bool, error) {
 		return false, fmt.Errorf("check {{VariableName}} exists by id %d: %w", id, err)
 	}
 	return count > 0, nil
-}
-
-// Paginate 分页查询 {{StructName}} 列表。
-func (r *Repository) Paginate(ctx context.Context, baseURL string, pagination paginator.Pagination, args ...paginator.Option) (*{{ModelPackageName}}.{{StructName}}ListPaging, error) {
-	var {{VariableNamePlural}} []*{{ModelPackageName}}.{{StructName}}
-
-	db := r.mdbCtx(ctx).Model({{ModelPackageName}}.{{StructName}}{})
-	paging, err := paginator.Paginate(db, &{{VariableNamePlural}}, baseURL, paginator.Pagination{
-		Page:     pagination.Page,
-		PageSize: pagination.PageSize,
-		Order:    "desc",
-	}, args...)
-	if err != nil {
-		return nil, fmt.Errorf("paginate {{VariableNamePlural}}: %w", err)
-	}
-
-	return &{{ModelPackageName}}.{{StructName}}ListPaging{
-		List:   {{VariableNamePlural}},
-		Paging: paging,
-	}, nil
 }
 
 // CreateOrUpdate 创建或更新 {{StructName}}。

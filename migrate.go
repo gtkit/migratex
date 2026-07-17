@@ -38,6 +38,7 @@ type config struct {
 	modelDir       string
 	repositoryDir  string
 	ddlDir         string
+	cmdDir         string
 	timeout        time.Duration
 	logger         migration.Logger
 	ddlModels      []any
@@ -105,6 +106,15 @@ func WithDDLDir(dir string) Option {
 	}
 }
 
+// WithCmdDir 设置 make cmd 生成目录（默认 "cmd"）.
+func WithCmdDir(dir string) Option {
+	return func(c *config) {
+		if dir != "" {
+			c.cmdDir = filepath.Clean(dir)
+		}
+	}
+}
+
 // WithTimeout 设置迁移操作超时（默认 5 分钟）.
 // 超时同时决定 MySQL advisory lock 的最长等待时间.
 func WithTimeout(d time.Duration) Option {
@@ -140,6 +150,7 @@ func defaultConfig() *config {
 		modelDir:       "internal/models",
 		repositoryDir:  "internal/repository",
 		ddlDir:         "database/ddl",
+		cmdDir:         "cmd",
 		timeout:        5 * time.Minute,
 		logger:         migration.DefaultLogger(),
 		providerOpener: newGooseProvider,
@@ -182,6 +193,7 @@ func NewCommands(db *gorm.DB, opts ...Option) (*Commands, error) {
 			RepositoryDir: cfg.repositoryDir,
 			MigrationDir:  cfg.migrationDir,
 			DDLDir:        cfg.ddlDir,
+			CmdDir:        cfg.cmdDir,
 			DB:            cfg.db,
 			DDLModels:     cfg.ddlModels,
 		}),

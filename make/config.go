@@ -11,6 +11,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// defaultProjectName 是 ProjectName 的占位符默认值：调用方未显式设置项目名（module
+// path）时保留此值，生成器据此判断需从 go.mod 解析或拒绝落盘含导入路径的 Go 代码。
+const defaultProjectName = "project_name"
+
 // Config 控制 make 系列命令的生成目录和 DDL 上下文。
 type Config struct {
 	ProjectName   string
@@ -18,17 +22,19 @@ type Config struct {
 	RepositoryDir string
 	MigrationDir  string
 	DDLDir        string
+	CmdDir        string
 	DB            *gorm.DB
 	DDLModels     []any
 }
 
 func defaultConfig() Config {
 	return Config{
-		ProjectName:   "project_name",
+		ProjectName:   defaultProjectName,
 		ModelDir:      "internal/models",
 		RepositoryDir: "internal/repository",
 		MigrationDir:  "database/migrations",
 		DDLDir:        "database/ddl",
+		CmdDir:        "cmd",
 	}
 }
 
@@ -36,12 +42,13 @@ func normalizeConfig(cfg Config) Config {
 	def := defaultConfig()
 
 	if cfg.ProjectName == "" {
-		cfg.ProjectName = def.ProjectName
+		cfg.ProjectName = defaultProjectName
 	}
 	cfg.ModelDir = cleanDir(cfg.ModelDir, def.ModelDir)
 	cfg.RepositoryDir = cleanDir(cfg.RepositoryDir, def.RepositoryDir)
 	cfg.MigrationDir = cleanDir(cfg.MigrationDir, def.MigrationDir)
 	cfg.DDLDir = cleanDir(cfg.DDLDir, def.DDLDir)
+	cfg.CmdDir = cleanDir(cfg.CmdDir, def.CmdDir)
 	cfg.DDLModels = slices.Clone(cfg.DDLModels)
 
 	return cfg
@@ -69,6 +76,9 @@ func resolveConfig(cmd *cobra.Command, base Config) Config {
 	}
 	if dir := readStringFlag(cmd, "ddl-dir"); dir != "" {
 		cfg.DDLDir = filepath.Clean(dir)
+	}
+	if dir := readStringFlag(cmd, "cmd-dir"); dir != "" {
+		cfg.CmdDir = filepath.Clean(dir)
 	}
 
 	return normalizeConfig(cfg)
@@ -131,6 +141,10 @@ func repositoryUtilFilePath(cfg Config, model Model) string {
 
 func dbtxFilePath(cfg Config) string {
 	return filepath.Join(cfg.RepositoryDir, "dbtx", "dbtx.go")
+}
+
+func cmdFilePath(cfg Config, model Model) string {
+	return filepath.Join(cfg.CmdDir, model.PackageName+".go")
 }
 
 func migrationFilePath(cfg Config, fileName string) string {

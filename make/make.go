@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/gtkit/migratex/console"
 	"github.com/gtkit/migratex/file"
+	"github.com/gtkit/migratex/migration"
 	"github.com/gtkit/stringx"
 	"github.com/spf13/cobra"
 )
@@ -70,6 +72,7 @@ func NewCommand(base Config) *cobra.Command {
 	root.PersistentFlags().String("repository-dir", "", "Override repository output directory")
 	root.PersistentFlags().String("migration-dir", "", "Override migration output directory")
 	root.PersistentFlags().String("ddl-dir", "", "Override DDL output directory")
+	root.PersistentFlags().String("cmd-dir", "", "Override cmd output directory")
 
 	root.AddCommand(
 		newCMDCommand(base),
@@ -98,11 +101,83 @@ func makeModelFromString(project, action, name, column string) Model {
 }
 
 func enrichModel(cfg Config, model Model) Model {
-	model.ProjectName = cfg.ProjectName
+	projectName := effectiveProjectName(cfg)
+	model.ProjectName = projectName
 	model.ModelPackageName = modelPackageName(cfg.ModelDir)
-	model.ModelsImportPath = moduleImportPath(cfg.ProjectName, cfg.ModelDir)
-	model.DbtxImportPath = moduleImportPath(cfg.ProjectName, filepath.Join(cfg.RepositoryDir, "dbtx"))
+	model.ModelsImportPath = moduleImportPath(projectName, cfg.ModelDir)
+	model.DbtxImportPath = moduleImportPath(projectName, filepath.Join(cfg.RepositoryDir, "dbtx"))
 	return model
+}
+
+// effectiveProjectName 返回生成用的项目名（module path）：调用方显式设置时原样返回；
+// 仍是占位符默认值时尝试从当前工作目录的 go.mod 解析，解析失败则退回占位符（由
+// requireModulePath 在落盘前统一拦截）.
+func effectiveProjectName(cfg Config) string {
+	if cfg.ProjectName != defaultProjectName {
+		return cfg.ProjectName
+	}
+	if resolved, err := resolveModulePath("."); err == nil {
+		return resolved
+	}
+	return defaultProjectName
+}
+
+// requireModulePath 在生成含导入路径的 Go 代码前校验已确定真实 module path.
+// 仍为占位符时返回包装 migration.ErrInvalidArgument 的错误，调用方据此在落盘前中止.
+func requireModulePath(cfg Config) error {
+	if effectiveProjectName(cfg) != defaultProjectName {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: cannot determine module path; set it with migrate.WithProjectName or run inside a module with a go.mod",
+		migration.ErrInvalidArgument,
+	)
+}
+
+// resolveModulePath 从 startDir 起向上查找 go.mod，返回其 module 指令声明的 path.
+// go.mod 缺失、无 module 指令或读取失败时返回包装 migration.ErrInvalidArgument 的错误.
+func resolveModulePath(startDir string) (string, error) {
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve start dir %q: %v", migration.ErrInvalidArgument, startDir, err)
+	}
+
+	for {
+		goModPath := filepath.Join(dir, "go.mod")
+		data, readErr := os.ReadFile(goModPath)
+		switch {
+		case readErr == nil:
+			if modPath := parseModuleDirective(data); modPath != "" {
+				return modPath, nil
+			}
+			return "", fmt.Errorf("%w: %s has no module directive", migration.ErrInvalidArgument, goModPath)
+		case !errors.Is(readErr, os.ErrNotExist):
+			return "", fmt.Errorf("%w: read %s: %v", migration.ErrInvalidArgument, goModPath, readErr)
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("%w: no go.mod found from %q upward", migration.ErrInvalidArgument, startDir)
+		}
+		dir = parent
+	}
+}
+
+// parseModuleDirective 从 go.mod 内容中取首个 module 指令声明的 path；无有效指令返回空串.
+// go.mod 的 module 指令恒为单行 `module <path>`，逐行匹配、去行尾注释与可选引号即可.
+func parseModuleDirective(data []byte) string {
+	for line := range strings.Lines(string(data)) {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module")
+		if !ok || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if idx := strings.Index(rest, "//"); idx >= 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		return strings.Trim(rest, "\"`")
+	}
+	return ""
 }
 
 // createFileFromStub 读取 stub 文件并进行变量替换.

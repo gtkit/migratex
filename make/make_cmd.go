@@ -1,8 +1,6 @@
 package make
 
 import (
-	"fmt"
-
 	"github.com/gtkit/migratex/console"
 	"github.com/spf13/cobra"
 )
@@ -20,15 +18,17 @@ func newCMDCommand(base Config) *cobra.Command {
 
 func runMakeCMD(cmd *cobra.Command, args []string, base Config) error {
 	cfg := resolveConfig(cmd, base)
+	if err := requireModulePath(cfg); err != nil {
+		return err
+	}
 	model := enrichModel(cfg, makeModelFromString(cfg.ProjectName, "cmd", args[0], ""))
-	filePath := fmt.Sprintf("cmd/%s.go", model.PackageName)
 
-	if err := createFileFromStub(filePath, "cmd", model, writeFailIfExists); err != nil {
+	if err := createFileFromStub(cmdFilePath(cfg, model), "cmd", model, writeFailIfExists); err != nil {
 		return err
 	}
 
 	console.Success("command name: " + model.PackageName)
 	console.Success("command variable name: cmd.Cmd" + model.StructName)
-	console.Warning("please edit main.go's app.Commands slice to register command")
+	console.Warning("register it on your root command via AddCommand(cmd.Cmd" + model.StructName + ")")
 	return nil
 }

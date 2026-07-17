@@ -2,11 +2,8 @@
 package {{ModelPackageName}}
 
 import (
+	"encoding/json"
 	"strconv"
-
-	"{{ProjectName}}/internal/pkg/paginator"
-
-	"github.com/gtkit/json"
 )
 
 type {{StructName}} struct {
@@ -20,11 +17,6 @@ type {{StructName}} struct {
 // TableName 指定表名。
 func ({{VariableName}} *{{StructName}}) TableName() string {
 	return "{{TableName}}"
-}
-
-type {{StructName}}ListPaging struct {
-	List   []*{{StructName}}    `json:"list"`
-	Paging paginator.Paging `json:"paging"`
 }
 
 // GetStringID 获取 ID 的字符串格式.

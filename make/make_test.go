@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -605,6 +606,195 @@ func TestNewCommandInstancesAreIsolated(t *testing.T) {
 	if err != nil || len(bFiles) != 1 {
 		t.Fatalf("expected instance B migration in b/migrations, got %v (err=%v)", bFiles, err)
 	}
+}
+
+func TestGeneratedModelRepositoryDecoupled(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	executeMakeCommand(t, Config{ProjectName: "example.com/app"}, "model", "user")
+
+	modelPath := filepath.Join(tmpDir, "internal/models/user.go")
+	repoPath := filepath.Join(tmpDir, "internal/repository/user/user_util.go")
+	for _, p := range []string{modelPath, repoPath} {
+		assertGoFileParses(t, p)
+		assertGoFileFormatted(t, p)
+	}
+
+	model := readFile(t, modelPath)
+	if !strings.Contains(model, `"encoding/json"`) {
+		t.Fatalf("model must serialize via stdlib encoding/json, got:\n%s", model)
+	}
+	for _, banned := range []string{"paginator", "gtkit/json", "ListPaging"} {
+		if strings.Contains(model, banned) {
+			t.Fatalf("model must not reference %q, got:\n%s", banned, model)
+		}
+	}
+
+	repo := readFile(t, repoPath)
+	for _, banned := range []string{"paginator", "func (r *Repository) Paginate("} {
+		if strings.Contains(repo, banned) {
+			t.Fatalf("repository must not reference %q, got:\n%s", banned, repo)
+		}
+	}
+	for _, keep := range []string{
+		"func (r *Repository) Get(",
+		"func (r *Repository) ExistsByID(",
+		"func (r *Repository) CreateOrUpdate(",
+	} {
+		if !strings.Contains(repo, keep) {
+			t.Fatalf("repository must keep %q, got:\n%s", keep, repo)
+		}
+	}
+}
+
+func TestGeneratedCmdDropsRootCmdAssumption(t *testing.T) {
+	tmpDir := t.TempDir()
+	chdirForTest(t, tmpDir)
+
+	executeMakeCommand(t, Config{ProjectName: "example.com/app"}, "cmd", "backup_database")
+
+	cmdPath := filepath.Join(tmpDir, "cmd/backup_database.go")
+	assertGoFileParses(t, cmdPath)
+	assertGoFileFormatted(t, cmdPath)
+
+	content := readFile(t, cmdPath)
+	for _, banned := range []string{"rootCmd", "func init("} {
+		if strings.Contains(content, banned) {
+			t.Fatalf("generated command must not assume %q, got:\n%s", banned, content)
+		}
+	}
+	if !strings.Contains(content, "var CmdBackupDatabase") {
+		t.Fatalf("generated command must expose exported CmdBackupDatabase, got:\n%s", content)
+	}
+	if !strings.Contains(content, "AddCommand(cmd.CmdBackupDatabase)") {
+		t.Fatalf("generated command should document explicit AddCommand registration, got:\n%s", content)
+	}
+}
+
+func TestModulePathAutoResolution(t *testing.T) {
+	t.Run("go.mod fills import prefix when project name unset", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		writeFileForTest(t, tmpDir, "go.mod", "module example.com/derived\n\ngo 1.26\n")
+		chdirForTest(t, tmpDir)
+
+		executeMakeCommand(t, Config{}, "model", "user")
+
+		repo := readFile(t, filepath.Join(tmpDir, "internal/repository/user/user_util.go"))
+		if !strings.Contains(repo, `"example.com/derived/internal/models"`) {
+			t.Fatalf("import prefix should come from go.mod, got:\n%s", repo)
+		}
+	})
+
+	t.Run("explicit project name wins without go.mod", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		chdirForTest(t, tmpDir)
+
+		executeMakeCommand(t, Config{ProjectName: "example.com/explicit"}, "model", "user")
+
+		repo := readFile(t, filepath.Join(tmpDir, "internal/repository/user/user_util.go"))
+		if !strings.Contains(repo, `"example.com/explicit/internal/models"`) {
+			t.Fatalf("explicit project name should drive import prefix, got:\n%s", repo)
+		}
+	})
+
+	t.Run("unresolvable module path errors without writing files", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		chdirForTest(t, tmpDir)
+
+		err := executeMakeCommandWithError(Config{}, "model", "user")
+		if !errors.Is(err, migration.ErrInvalidArgument) {
+			t.Fatalf("want ErrInvalidArgument when module path is unresolvable, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(tmpDir, "internal")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("failed model generation must not write scaffold, stat internal: %v", statErr)
+		}
+	})
+
+	t.Run("help stays available without module path", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		chdirForTest(t, tmpDir)
+
+		if err := executeMakeCommandWithError(Config{}, "--help"); err != nil {
+			t.Fatalf("help must not require a module path, got: %v", err)
+		}
+	})
+}
+
+func TestMakeCmdDirIsConfigurable(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		args []string
+		want string
+	}{
+		{"default", Config{ProjectName: "example.com/app"}, []string{"cmd", "sync"}, "cmd/sync.go"},
+		{"config", Config{ProjectName: "example.com/app", CmdDir: "internal/commands"}, []string{"cmd", "sync"}, "internal/commands/sync.go"},
+		{"flag overrides config", Config{ProjectName: "example.com/app", CmdDir: "internal/commands"}, []string{"cmd", "sync", "--cmd-dir", "internal/other"}, "internal/other/sync.go"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			chdirForTest(t, tmpDir)
+			executeMakeCommand(t, tt.cfg, tt.args...)
+			assertFileExists(t, filepath.Join(tmpDir, tt.want))
+		})
+	}
+}
+
+func TestGeneratedScaffoldCompilesInFreshModule(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not available")
+	}
+
+	// go test 以包目录为工作目录：宿主模块根为其上一级，复用其 go.mod require 与 go.sum，
+	// 使生成物依赖的 gorm 能从本地模块缓存离线解析（GOPROXY=off），且版本随宿主漂移不失效.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	root := filepath.Dir(wd)
+	hostMod := readFile(t, filepath.Join(root, "go.mod"))
+	hostSum := readFile(t, filepath.Join(root, "go.sum"))
+
+	tmpDir := t.TempDir()
+	writeFileForTest(t, tmpDir, "go.mod", replaceModuleLine(hostMod, "example.com/app"))
+	writeFileForTest(t, tmpDir, "go.sum", hostSum)
+
+	chdirForTest(t, tmpDir)
+	executeMakeCommand(t, Config{ProjectName: "example.com/app"}, "model", "user")
+
+	build := exec.Command(goBin, "build", "./...")
+	build.Dir = tmpDir
+	build.Env = buildEnvOffline()
+	if out, buildErr := build.CombinedOutput(); buildErr != nil {
+		t.Fatalf("generated scaffold must compile in a fresh module: %v\n%s", buildErr, out)
+	}
+}
+
+// replaceModuleLine 把 go.mod 首个 module 指令替换为给定 module path，其余保持不变.
+func replaceModuleLine(goMod, modulePath string) string {
+	lines := strings.Split(goMod, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "module ") {
+			lines[i] = "module " + modulePath
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// buildEnvOffline 返回强制离线（仅本地模块缓存）并允许 -mod=mod 自动补全 go.mod 的环境.
+func buildEnvOffline() []string {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "GOPROXY=") || strings.HasPrefix(e, "GOFLAGS=") {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env, "GOPROXY=off", "GOFLAGS=-mod=mod")
 }
 
 var migrationFilenameFormat = regexp.MustCompile(`^\d{14,}_[a-z0-9_]+\.sql$`)

@@ -47,7 +47,7 @@ shop/
 └── internal/repository/
 ```
 
-`WithProjectName` 必须填写应用的 Go module path；它只影响 `make model`、`make migration create_*` 等生成代码的 import 路径。正式生产二进制通常只注册 `commands.Migrate`；代码生成命令可仅保留在开发工具二进制中。
+`WithProjectName` 用于设置应用的 Go module path，只影响 `make model`、`make cmd`、`make migration create_*` 等生成代码的 import 路径。**默认可省略**：未显式设置时，生成命令会从执行所在目录向上查找项目 `go.mod` 自动解析 module path；仅当既未设置、又无法从 `go.mod` 解析时，这些生成命令才返回包装 `migration.ErrInvalidArgument` 的错误并拒绝落盘（`migrate`/`lint`/`help` 等不需要 import 前缀的命令不受影响）。正式生产二进制通常只注册 `commands.Migrate`；代码生成命令可仅保留在开发工具二进制中。
 
 ## 完整接入 Demo
 
@@ -216,9 +216,9 @@ myapp make model user
 |---|---|
 | `<ModelDir>/model.go` | `BaseID` + `BaseTimeField` 公共嵌入字段（首次生成） |
 | `<ModelDir>/doc.go` | model 包注释（首次生成） |
-| `<ModelDir>/<name>.go` | 模型结构体 + `TableName` + `<Struct>ListPaging` + 序列化方法 |
+| `<ModelDir>/<name>.go` | 模型结构体 + `TableName` + `GetStringID` + 基于标准库 `encoding/json` 的序列化方法 |
 | `<RepositoryDir>/<name>/<name>_i.go` | `Repository` + `New(db *gorm.DB)` + `mdbCtx` 事务收口 |
-| `<RepositoryDir>/<name>/<name>_util.go` | `Get` / `ExistsByID` / `Paginate` / `CreateOrUpdate` |
+| `<RepositoryDir>/<name>/<name>_util.go` | `Get` / `ExistsByID` / `CreateOrUpdate` |
 | `<RepositoryDir>/dbtx/dbtx.go` | 基于 context 的事务传递与 gorm 事务管理器（首次生成） |
 
 生成的仓储遵循以下契约：
@@ -227,7 +227,38 @@ myapp make model user
 - **查询区分「未找到」与「库故障」**：`Get` 返回 `(<Model>, found bool, err error)`，`gorm.ErrRecordNotFound` 被拦在仓储内以 `found=false, err=nil` 表达，其余库错误以 `err != nil` 上抛，不吞错。
 - **存在性判断用强类型主键**：`ExistsByID(ctx, id int64)`，不生成基于动态字段名的 `IsExist`（免于 SQL 注入且无需白名单）。
 
-`dbtx` 包的 import 路径由 `WithRepositoryDir` 推导（默认 `<module>/internal/repository/dbtx`），与其生成位置保持同源。**前提**：`Paginate` 依赖使用方项目提供 `<module>/internal/pkg/paginator`（`Pagination`/`Option`/`Paging`/`Paginate`）；该包不由 migratex 生成，缺失时生成的仓储无法编译。
+`dbtx` 包的 import 路径由 `WithRepositoryDir` 推导（默认 `<module>/internal/repository/dbtx`），与其生成位置保持同源。生成的 model / repository / dbtx **只依赖标准库与 `gorm`**，在全新空项目（`go.mod` + `gorm` 依赖）内即可直接 `go build` 通过，不再依赖 `internal/pkg/paginator` 或 `github.com/gtkit/json`。
+
+分页按需自行实现——工具不内置分页约定。下面是一段纯 `gorm` 的示例，可直接加进生成的仓储：
+
+```go
+// Paginate 返回第 page 页（每页 size 条）及总数；调用方据 total 自行构造分页元数据。
+func (r *Repository) Paginate(ctx context.Context, page, size int) (items []models.User, total int64, err error) {
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 20
+	}
+	db := r.mdbCtx(ctx).Model(models.User{})
+	if err = db.Count(&total).Error; err != nil {
+		return nil, 0, fmt.Errorf("count users: %w", err)
+	}
+	if err = db.Order("id DESC").Offset((page - 1) * size).Limit(size).Find(&items).Error; err != nil {
+		return nil, 0, fmt.Errorf("list users: %w", err)
+	}
+	return items, total, nil
+}
+```
+
+### make cmd
+
+```bash
+# 生成一个 cobra 命令脚手架（名称用 snake_case）
+myapp make cmd backup_database
+```
+
+生成 `<CmdDir>/<name>.go`（默认 `cmd/backup_database.go`，`writeFailIfExists`——已存在则报错不覆盖），内容是导出的 `Cmd<Struct>`（如 `CmdBackupDatabase`）命令变量及其构造；**不自动注册**，请在你的 root 命令上显式 `rootCmd.AddCommand(cmd.CmdBackupDatabase)`（不假设你的命令骨架形态）。输出目录用 `WithCmdDir` 或 `--cmd-dir` 覆盖。
 
 ### lint 规则
 
@@ -319,11 +350,12 @@ goose 没有 dirty 锁死状态：迁移失败即停，**失败的迁移不会�
 
 | Option | 默认值 | 说明 |
 |---|---|---|
-| `WithProjectName(string)` | `project_name` | module path，用于代码生成 import 路径 |
+| `WithProjectName(string)` | 缺省时从 `go.mod` 解析 | module path，用于代码生成 import 路径；未设置时从项目 `go.mod` 自动解析 |
 | `WithMigrationDir(string)` | `database/migrations` | 迁移文件目录 |
 | `WithModelDir(string)` | `internal/models` | model 生成目录 |
 | `WithRepositoryDir(string)` | `internal/repository` | repository 生成目录 |
 | `WithDDLDir(string)` | `database/ddl` | DDL 输出目录 |
+| `WithCmdDir(string)` | `cmd` | `make cmd` 生成目录 |
 | `WithTimeout(time.Duration)` | 5 分钟 | 迁移操作超时，同时决定锁等待上限 |
 | `WithLogger(migration.Logger)` | stdout 日志 | 结构化日志注入（goose 日志也经此输出） |
 | `WithDDLModels(...any)` | 无 | 注册可用于 `make ddl` 的 GORM 模型 |
